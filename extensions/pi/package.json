@@ -1,0 +1,30 @@
+{
+  "name": "pi-pplx-proxy",
+  "version": "0.1.0",
+  "description": "Pi provider extension for a self-hosted pplx-proxy FastAPI service.",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "files": [
+    "index.js",
+    "provider.js",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pplx-proxy",
+    "perplexity",
+    "provider"
+  ]
+}
