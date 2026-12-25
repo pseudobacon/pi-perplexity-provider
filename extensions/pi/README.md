@@ -49,6 +49,10 @@ pi --provider pplx-proxy --model auto --print 'Hello'
 
 The always-valid `auto` model is available before the first catalogue request. Interactive Pi startup and opening `/model` refresh the live `/v1/models` catalogue; cached models can be reused offline. The first non-interactive `--list-models` invocation may therefore show only `auto` until a refresh has run.
 
+## Upstream metadata compatibility
+
+Reasoning controls are mapped from the proxy's `thinking` and `thinking_available` fields. Upstream `pplx-proxy` may omit `thinking_available` for some legacy thinking aliases. This repository intentionally contains no proxy patch or hardcoded model fallback, so those aliases may not advertise reasoning in Pi until the proxy exposes that metadata.
+
 ## Tool routing
 
 - **`PPLX_PI_TOOL_MODE=text` (default):** ordinary requests use Chat Completions. Pi's tool declarations and automatic output/cache fields are removed, so plain chat does not enter the experimental function bridge.
