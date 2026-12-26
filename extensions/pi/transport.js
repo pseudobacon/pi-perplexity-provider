@@ -6,6 +6,7 @@ import {
   PERPLEXITY_ORIGIN,
 } from './catalogue.js';
 import { providerError } from './errors.js';
+import { estimateTokens } from './usage.js';
 import { normalizeOrigin } from './origin.js';
 
 export { normalizeOrigin } from './origin.js';
@@ -449,6 +450,9 @@ export async function openAskStream({
 
   const request = {
     response: undefined,
+    // Estimate from the final wire payload (after any onPayload replacement),
+    // not from the pre-serialization transcript.
+    estimatedInputTokens: estimateTokens(payload.query_str),
     signal: controller.signal,
     timedOut: () => timedOut,
     callerAborted: () => callerAborted,

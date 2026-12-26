@@ -34,6 +34,7 @@ import {
   serializeTranscript,
   serializeTranscriptWithAttachments,
 } from '../extensions/pi/transport.js';
+import { estimateTokens, estimateUsage } from '../extensions/pi/usage.js';
 import {
   decodeImageBlock,
   uploadAttachment,
@@ -362,6 +363,27 @@ test('stream adapter emits balanced text events and terminates exactly once', as
   );
   assert.equal(terminal.message.content[0].text, 'Hello world');
   assert.equal(terminal.message.stopReason, 'stop');
+  // 'hi' (2 chars) -> 1 input token; 'Hello world' (11 chars) -> 3 output tokens.
+  assert.deepEqual(terminal.message.usage, {
+    input: 1, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 4,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
+});
+
+test('token estimation is a deterministic char-based approximation', () => {
+  assert.equal(estimateTokens(''), 0);
+  assert.equal(estimateTokens('hi'), 1);
+  assert.equal(estimateTokens('abcd'), 1);
+  assert.equal(estimateTokens('abcde'), 2);
+  assert.equal(estimateTokens(undefined), 0);
+  assert.deepEqual(estimateUsage({ inputTokens: 5, outputText: 'Hello world' }), {
+    input: 5, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 8,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
+  assert.deepEqual(estimateUsage({}), {
+    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
 });
 
 test('stream adapter rejects unsupported options before opening a request', async () => {
