@@ -1,4 +1,4 @@
-const PROVIDER_ERROR = Symbol.for('perplexity-app2api.provider-error');
+const PROVIDER_ERROR = Symbol.for('pi-perplexity-provider.provider-error');
 
 /** Create a fixed, safe-to-display provider error without retaining upstream text. */
 export function providerError(message, code, { status, cause } = {}) {

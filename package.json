@@ -1,5 +1,5 @@
 {
-  "name": "perplexity-app2api",
+  "name": "pi-perplexity-provider",
   "version": "0.1.0",
   "private": true,
   "description": "Direct native Pi provider extension for Perplexity.",
