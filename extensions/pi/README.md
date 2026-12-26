@@ -26,7 +26,7 @@ Only load extensions from sources you trust.
 
 The provider uses a Perplexity session cookie. Stored Pi credentials take precedence over ambient environment values.
 
-- Run `/perplexity-login` and paste a session cookie, cookie header, or raw `__Secure-next-auth.session-token` value. `/perplexity-config` shows whether a credential is stored and can set a cookie-file path or clear the stored credential. `/login perplexity` is also supported when the host exposes it. `/perplexity-quota` shows the subscription tier and remaining query budget from `GET /rest/rate-limit` (the reset window is not reported by that endpoint).
+- Run `/perplexity-login` for email + OTP login: it requests a code from Perplexity's NextAuth (`/api/auth/csrf` → `signin-email` → `signin-otp`) and stores the resulting session token. Set `PPLX_EMAIL` / `PPLX_OTP` to skip the prompts. `/perplexity-login --browser` keeps the old paste-a-cookie flow. `/perplexity-config` shows whether a credential is stored and can set a cookie-file path or clear the stored credential. `/login perplexity` is also supported when the host exposes it. `/perplexity-quota` shows the subscription tier and remaining query budget from `GET /rest/rate-limit` (the reset window is not reported by that endpoint).
 - Set `PPLX_COOKIE` to a session cookie, cookie header, JSON cookie map, or raw session token.
 - Set `PPLX_COOKIE_FILE` to a file containing one of those values. A missing, unreadable, or blank cookie file fails closed; it does not fall back to another source.
 

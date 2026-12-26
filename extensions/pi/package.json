@@ -22,6 +22,7 @@
     "catalogue.js",
     "errors.js",
     "origin.js",
+    "otpLogin.js",
     "stream.js",
     "transport.js",
     "uploads.js",

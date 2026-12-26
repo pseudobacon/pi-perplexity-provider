@@ -24,6 +24,7 @@ import {
   registerPerplexityExtension,
 } from '../extensions/pi/provider.js';
 import { createPerplexityStreamHandler } from '../extensions/pi/stream.js';
+import { loginWithEmailOtp, sessionTokenFromSetCookies } from '../extensions/pi/otpLogin.js';
 import { accountKeyFor, createThreadStore } from '../extensions/pi/threads.js';
 import { clearAllChats, clearTrackedChats, formatClearAllResult, formatClearChatsResult } from '../extensions/pi/clearChats.js';
 import {
@@ -533,7 +534,7 @@ test('perplexity commands register login and config handlers', () => {
   const registered = [];
   assert.equal(registerPerplexityCommands({ registerCommand: (name, definition) => registered.push({ name, ...definition }) }), true);
   assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota', 'perplexity-incognito', 'perplexity-clear', 'perplexity-clear-chats', 'perplexity-clear-all']);
-  assert.match(registered[0].description, /session cookie/);
+  assert.match(registered[0].description, /email OTP/);
   assert.match(registered[1].description, /configuration/);
 });
 
@@ -642,6 +643,60 @@ test('command handlers tolerate missing ctx.ui and cancelled prompts', async () 
   await config.handler({}, ctx);
   assert.deepEqual(notifications, [{ message: 'Perplexity login cancelled', severity: 'warning' }]);
   assert.equal(files.size, 0);
+});
+
+function otpFetch({ otpToken = 'fixture-jwt-token', chunked = false } = {}) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : undefined, cookie: init.headers?.cookie });
+    if (String(url).endsWith('/api/auth/csrf')) {
+      const headers = new Headers({ 'content-type': 'application/json' });
+      headers.append('set-cookie', 'next-auth.csrf-token=csrf-cookie; Path=/; HttpOnly');
+      return new Response(JSON.stringify({ csrfToken: 'csrf-123' }), { status: 200, headers });
+    }
+    if (String(url).endsWith('/api/auth/signin-email')) {
+      return new Response(JSON.stringify({ success: 'Email sign in triggered' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).endsWith('/api/auth/signin-otp')) {
+      if (chunked) {
+        const headers = new Headers({ 'content-type': 'application/json' });
+        headers.append('set-cookie', `__Secure-next-auth.session-token.0=${otpToken.slice(0, 8)}; Path=/`);
+        headers.append('set-cookie', `__Secure-next-auth.session-token.1=${otpToken.slice(8)}; Path=/`);
+        return new Response(JSON.stringify({}), { status: 200, headers });
+      }
+      return new Response(JSON.stringify({ token: otpToken, status: 'success' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  return { calls, fetch };
+}
+
+test('email OTP login exchanges CSRF + code for a session token', async () => {
+  const { calls, fetch } = otpFetch();
+  const token = await loginWithEmailOtp({
+    email: 'user@test.com', fetch, env: {}, origin: 'https://www.perplexity.ai',
+    promptForOtp: async (address) => { assert.equal(address, 'user@test.com'); return '123456'; },
+  });
+  assert.equal(token, 'fixture-jwt-token');
+  assert.deepEqual(calls.map((c) => c.url), [
+    'https://www.perplexity.ai/api/auth/csrf',
+    'https://www.perplexity.ai/api/auth/signin-email',
+    'https://www.perplexity.ai/api/auth/signin-otp',
+  ]);
+  assert.deepEqual(calls[1].body, { email: 'user@test.com', csrfToken: 'csrf-123' });
+  assert.deepEqual(calls[2].body, { email: 'user@test.com', otp: '123456', csrfToken: 'csrf-123' });
+  assert.equal(calls[1].cookie, 'next-auth.csrf-token=csrf-cookie');
+});
+
+test('email OTP login accepts chunked Set-Cookie session tokens and env OTP', async () => {
+  const { fetch } = otpFetch({ chunked: true });
+  const token = await loginWithEmailOtp({ email: 'user@test.com', fetch, env: { PPLX_OTP: '654321' }, origin: 'https://www.perplexity.ai' });
+  assert.equal(token, 'fixture-jwt-token');
+  assert.equal(sessionTokenFromSetCookies(['__Secure-next-auth.session-token=abc%20def; Path=/']), 'abc def');
+  await assert.rejects(
+    () => loginWithEmailOtp({ email: 'not-an-email', fetch, env: {} }),
+    (error) => error.code === 'OTP_EMAIL_INVALID',
+  );
 });
 
 test('stream adapter gives actionable guidance for reasoning controls', async () => {

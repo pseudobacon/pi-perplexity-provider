@@ -9,6 +9,7 @@ import { normalizeOrigin } from './origin.js';
 import { PERPLEXITY_ORIGIN } from './catalogue.js';
 import { createThreadStore } from './threads.js';
 import { clearAllChats, clearTrackedChats, formatClearAllResult, formatClearChatsResult } from './clearChats.js';
+import { loginWithEmailOtp } from './otpLogin.js';
 
 export const PROVIDER_ID = 'perplexity';
 
@@ -270,25 +271,63 @@ export function registerPerplexityCommands(pi, dependencies = {}) {
   };
 
   pi.registerCommand('perplexity-login', {
-    description: 'Store a Perplexity session cookie for the native provider',
-    handler: async (_args, ctx) => {
+    description: 'Log in to Perplexity via email OTP (or --browser to paste a cookie)',
+    handler: async (args, ctx) => {
       if (!ctx?.ui || typeof ctx.ui.input !== 'function' || typeof ctx.ui.notify !== 'function') return;
-      let value;
-      try {
-        value = await ctx.ui.input(
-          'Perplexity session cookie, cookie header, or session token',
-          'Paste a session cookie or token',
-        );
-      } catch {
+      const tokens = String(args ?? '').trim().split(/\s+/).filter(Boolean);
+      if (tokens.includes('--help') || tokens.includes('-h')) {
+        ctx.ui.notify('Usage: /perplexity-login [--browser]\n\nDefault: email + OTP code. --browser: paste a session cookie, cookie header, or token.', 'info');
         return;
       }
-      if (!value?.trim()) {
+      const browser = tokens.includes('--browser') || tokens.includes('--cookie') || tokens.includes('--manual');
+      if (browser) {
+        let value;
+        try {
+          value = await ctx.ui.input(
+            'Perplexity session cookie, cookie header, or session token',
+            'Paste a session cookie or token',
+          );
+        } catch {
+          return;
+        }
+        if (!value?.trim()) {
+          ctx.ui.notify('Perplexity login cancelled', 'warning');
+          return;
+        }
+        try {
+          await setStoredCookie({ value, ...deps });
+          ctx.ui.notify('Perplexity credential stored', 'info');
+          if (deps.env.PPLX_COOKIE || deps.env.PPLX_COOKIE_FILE) {
+            ctx.ui.notify('Saved credential shadows PPLX_COOKIE / PPLX_COOKIE_FILE', 'warning');
+          }
+        } catch {
+          ctx.ui.notify('Perplexity login failed', 'error');
+        }
+        return;
+      }
+      // Email OTP flow: request a code, prompt for it, store the session token.
+      let email = String(deps.env.PPLX_EMAIL ?? '').trim();
+      if (!email) {
+        try {
+          email = (await ctx.ui.input('Perplexity email', 'you@example.com'))?.trim() ?? '';
+        } catch {
+          return;
+        }
+      }
+      if (!email) {
         ctx.ui.notify('Perplexity login cancelled', 'warning');
         return;
       }
       try {
-        await setStoredCookie({ value, ...deps });
-        ctx.ui.notify('Perplexity credential stored', 'info');
+        const token = await loginWithEmailOtp({
+          email,
+          fetch: dependencies.fetch ?? globalThis.fetch,
+          env: deps.env,
+          origin: deps.env.PPLX_ORIGIN ? normalizeOrigin(deps.env.PPLX_ORIGIN) : PERPLEXITY_ORIGIN,
+          promptForOtp: async (address) => (await ctx.ui.input(`OTP code sent to ${address}`, '123456'))?.trim() || undefined,
+        });
+        await setStoredCookie({ value: token, ...deps });
+        ctx.ui.notify('Perplexity login successful. Credential stored.', 'info');
         if (deps.env.PPLX_COOKIE || deps.env.PPLX_COOKIE_FILE) {
           ctx.ui.notify('Saved credential shadows PPLX_COOKIE / PPLX_COOKIE_FILE', 'warning');
         }
