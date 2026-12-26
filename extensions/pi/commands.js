@@ -387,6 +387,30 @@ export function registerPerplexityCommands(pi, dependencies = {}) {
     },
   });
 
+  pi.registerCommand('perplexity-incognito', {
+    description: 'Toggle incognito mode (PPLX_INCOGNITO): on/off/status',
+    handler: async (args, ctx) => {
+      if (!ctx?.ui || typeof ctx.ui.notify !== 'function') return;
+      const arg = String(args ?? '').trim().toLowerCase();
+      const current = ['1', 'true', 'yes', 'on'].includes(String(deps.env.PPLX_INCOGNITO ?? '').trim().toLowerCase());
+      if (arg === '' || arg === 'status') {
+        ctx.ui.notify(`Perplexity incognito is ${current ? 'on' : 'off'}`, 'info');
+        return;
+      }
+      if (['on', '1', 'true', 'yes'].includes(arg)) {
+        deps.env.PPLX_INCOGNITO = '1';
+        ctx.ui.notify('Perplexity incognito on (threads not saved upstream)', 'info');
+        return;
+      }
+      if (['off', '0', 'false', 'no'].includes(arg)) {
+        deps.env.PPLX_INCOGNITO = '0';
+        ctx.ui.notify('Perplexity incognito off', 'info');
+        return;
+      }
+      ctx.ui.notify('Usage: /perplexity-incognito [on|off|status]', 'warning');
+    },
+  });
+
   pi.registerCommand('perplexity-clear', {
     description: 'Forget the Perplexity thread for this Pi session (next prompt starts a new thread)',
     handler: async (_args, ctx) => {

@@ -2,6 +2,7 @@ import {
   openAskStream,
   consumeAskStream,
   createNativeStreamParser,
+  incognitoEnabled,
   transportError,
 } from './transport.js';
 import { normalizeOrigin } from './origin.js';
@@ -110,12 +111,19 @@ export function createPerplexityStreamHandler({
         if (!options?.apiKey) {
           throw transportError('No Perplexity session cookie is configured. Run /login perplexity or set PPLX_COOKIE.', 'COOKIE_REQUIRED');
         }
+        // Incognito turns are not saved upstream, so they must not reuse or
+        // persist a Perplexity thread. Env PPLX_INCOGNITO is the session default;
+        // an explicit options.incognito wins.
+        const incognito = incognitoEnabled({
+          incognito: options?.incognito,
+          env: { ...defaultEnv, ...(options.env ?? {}) },
+        });
         // v3 thread reuse: one Perplexity thread per Pi session. No sessionId
         // means stateless behavior, exactly as v1.
         let lastBackendUuid;
         let continuation = false;
         let rootBackendUuid;
-        if (typeof options?.sessionId === 'string' && options.sessionId && threadStore) {
+        if (!incognito && typeof options?.sessionId === 'string' && options.sessionId && threadStore) {
           try {
             const entry = await threadStore.get({ sessionId: options.sessionId, cookie: options.apiKey });
             if (entry?.backendUuid && Array.isArray(context?.messages)
@@ -143,6 +151,7 @@ export function createPerplexityStreamHandler({
           headers: options.headers,
           lastBackendUuid: uuid,
           continuation: cont,
+          incognito,
         });
         let request;
         try {
@@ -177,7 +186,7 @@ export function createPerplexityStreamHandler({
           },
         });
         await consumeStream({ request, parser, onEvent: options.onProviderStreamEvent });
-        if (typeof options?.sessionId === 'string' && options.sessionId && threadStore) {
+        if (!incognito && typeof options?.sessionId === 'string' && options.sessionId && threadStore) {
           const persistUuid = rootBackendUuid ?? firstBackendUuid;
           if (persistUuid) {
             try {

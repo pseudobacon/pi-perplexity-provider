@@ -290,6 +290,10 @@ test('buildAskPayload uses the native stateless envelope and mode mapping', () =
   const otherPayload = buildAskPayload({ id: 'gpt_non_reasoning' }, '{"query":"hi"}', { env: {}, uuid: () => 'uuid' });
   assert.equal(otherPayload.params.mode, 'copilot');
   assert.equal(otherPayload.params.model_preference, 'gpt_non_reasoning');
+  assert.equal(autoPayload.params.is_incognito, false);
+  assert.equal(buildAskPayload({ id: 'auto' }, '{"query":"hi"}', { env: {}, uuid: () => 'uuid', incognito: true }).params.is_incognito, true);
+  assert.equal(buildAskPayload({ id: 'auto' }, '{"query":"hi"}', { env: { PPLX_INCOGNITO: 'true' }, uuid: () => 'uuid' }).params.is_incognito, true);
+  assert.equal(buildAskPayload({ id: 'auto' }, '{"query":"hi"}', { env: { PPLX_INCOGNITO: '1' }, uuid: () => 'uuid', incognito: false }).params.is_incognito, false);
 });
 
 test('askHeaders cannot be overridden for authentication or endpoint fields', () => {
@@ -506,7 +510,7 @@ test('formatConfigStatus leads with the effective source and hides unset validit
 test('perplexity commands register login and config handlers', () => {
   const registered = [];
   assert.equal(registerPerplexityCommands({ registerCommand: (name, definition) => registered.push({ name, ...definition }) }), true);
-  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota', 'perplexity-clear', 'perplexity-clear-chats']);
+  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota', 'perplexity-incognito', 'perplexity-clear', 'perplexity-clear-chats']);
   assert.match(registered[0].description, /session cookie/);
   assert.match(registered[1].description, /configuration/);
 });
@@ -953,6 +957,50 @@ test('v3 stale thread (404) retries once with a fresh thread', async () => {
   assert.equal(payloads[0].params.last_backend_uuid, 'backend-1');
   assert.equal(payloads[1].params.last_backend_uuid, null);
   assert.equal(JSON.parse(payloads[1].query_str).history.length, 2);
+});
+
+test('incognito turns do not reuse or persist a thread', async () => {
+  const store = memoryThreadStore({ 'sess-1': { backendUuid: 'backend-1', messageCount: 1 } });
+  const payloads = [];
+  const handler = createPerplexityStreamHandler({
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    fetch: recordingFetch(payloads),
+    env: {},
+    threadStore: store,
+  });
+  const stream = handler.stream(MODEL, {
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'Hello world' },
+      { role: 'user', content: 'again' },
+    ],
+  }, { apiKey: COOKIE, sessionId: 'sess-1', incognito: true });
+  assert.equal((await waitForTerminal(stream)).type, 'done');
+  assert.equal(payloads[0].params.is_incognito, true);
+  assert.equal(payloads[0].params.last_backend_uuid, null);
+  assert.equal(store.calls.get.length, 0);
+  assert.equal(store.calls.set.length, 0);
+});
+
+test('perplexity-incognito command toggles PPLX_INCOGNITO for the session', async () => {
+  const registered = [];
+  const env = {};
+  registerPerplexityCommands(
+    { registerCommand: (name, definition) => registered.push({ name, ...definition }) },
+    { env },
+  );
+  const command = registered.find((c) => c.name === 'perplexity-incognito');
+  const notes = [];
+  const ctx = { ui: { notify: (message) => notes.push(message) } };
+  await command.handler('on', ctx);
+  assert.equal(env.PPLX_INCOGNITO, '1');
+  await command.handler('', ctx);
+  assert.match(notes.at(-1), /incognito is on/);
+  await command.handler('off', ctx);
+  assert.equal(env.PPLX_INCOGNITO, '0');
+  await command.handler('bogus', ctx);
+  assert.match(notes.at(-1), /Usage:/);
 });
 
 test('v3 without sessionId stays stateless', async () => {
