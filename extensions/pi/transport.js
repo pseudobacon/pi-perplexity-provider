@@ -261,11 +261,18 @@ export function upstreamModelId(model) {
   return id.trim();
 }
 
+export function incognitoEnabled({ incognito, env = process.env } = {}) {
+  if (typeof incognito === 'boolean') return incognito;
+  const value = String(env?.PPLX_INCOGNITO ?? '').trim().toLowerCase();
+  return ['1', 'true', 'yes', 'on'].includes(value);
+}
+
 export function buildAskPayload(model, query, {
   env = process.env,
   uuid = randomUUID,
   attachments = [],
   lastBackendUuid = null,
+  incognito,
 } = {}) {
   if (typeof query !== 'string' || (!query && attachments.length === 0)) {
     throw transportError('Perplexity query must be a non-empty string', 'PAYLOAD_INVALID');
@@ -281,7 +288,7 @@ export function buildAskPayload(model, query, {
       attachments: [...attachments],
       frontend_context_uuid: uuid(),
       frontend_uuid: uuid(),
-      is_incognito: false,
+      is_incognito: incognitoEnabled({ incognito, env }),
       language: language(env),
       // v3: reuse the Perplexity thread root for a matching Pi session, else start a new thread.
       last_backend_uuid: typeof lastBackendUuid === 'string' && lastBackendUuid ? lastBackendUuid : null,
@@ -397,6 +404,7 @@ export async function openAskStream({
   headers,
   lastBackendUuid,
   continuation = false,
+  incognito,
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('A fetch implementation is required');
   const normalizedOrigin = normalizeOrigin(origin);
@@ -411,7 +419,7 @@ export async function openAskStream({
       timeoutMs,
     })
     : [];
-  let payload = buildAskPayload(model, query, { env, uuid, attachments: attachmentUrls, lastBackendUuid });
+  let payload = buildAskPayload(model, query, { env, uuid, attachments: attachmentUrls, lastBackendUuid, incognito });
   if (typeof onPayload === 'function') {
     const replacement = await onPayload(payload, model);
     if (replacement !== undefined) payload = replacement;
