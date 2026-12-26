@@ -1,6 +1,6 @@
 {
   "name": "pi-perplexity-provider",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Native Pi provider extension for Perplexity: direct authenticated access to www.perplexity.ai, dynamic Pro/Max model discovery, thread reuse, and latest-turn image uploads.",
   "license": "MIT",
   "author": "pseudobacon",

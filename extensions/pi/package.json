@@ -1,6 +1,6 @@
 {
   "name": "pi-perplexity-provider",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Direct native Pi provider extension for Perplexity.",
   "license": "MIT",
   "repository": {

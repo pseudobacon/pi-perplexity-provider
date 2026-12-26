@@ -267,18 +267,18 @@ test('serializeTranscript folds system prompts, preserves history, and rejects n
   );
 });
 
-test('serializeTranscript uses a plain string for single-turn requests without instructions or history', () => {
+test('serializeTranscript uses a plain string for single-turn requests, folding instructions into a preface', () => {
   assert.equal(
     serializeTranscript({ messages: [{ role: 'user', content: 'just a question' }] }, { getCurrentSystemPrompt: () => '' }),
     'just a question',
   );
-  const withPrompt = JSON.parse(serializeTranscript(
-    { messages: [{ role: 'user', content: 'just a question' }] },
-    { getCurrentSystemPrompt: () => 'folded prompt' },
-  ));
-  assert.equal(withPrompt.query, 'just a question');
-  assert.deepEqual(withPrompt.instructions, ['folded prompt']);
-  assert.equal('history' in withPrompt, false);
+  assert.equal(
+    serializeTranscript(
+      { messages: [{ role: 'user', content: 'just a question' }] },
+      { getCurrentSystemPrompt: () => 'folded prompt' },
+    ),
+    'folded prompt\n\njust a question',
+  );
 });
 
 test('buildAskPayload uses the native stateless envelope and mode mapping', () => {
@@ -1030,6 +1030,27 @@ test('v3 follow-up reuses the stored thread root without replaying history', asy
   assert.equal(payloads[0].params.last_backend_uuid, 'backend-1');
   assert.equal(payloads[0].query_str, 'again');
   assert.deepEqual(store.calls.set, [{ sessionId: 'sess-1', backendUuid: 'backend-1', messageCount: 3 }]);
+});
+
+test('v3 side-channel call with a short context does not clobber the session thread', async () => {
+  // Advisor consultations share the Pi sessionId but send a single synthesized
+  // message; persisting them would reset messageCount and hijack the thread root.
+  const store = memoryThreadStore({ 'sess-1': { backendUuid: 'backend-1', messageCount: 3 } });
+  const payloads = [];
+  const handler = createPerplexityStreamHandler({
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => 'advisor prompt',
+    fetch: recordingFetch(payloads),
+    env: {},
+    threadStore: store,
+  });
+  const stream = handler.stream(MODEL, {
+    messages: [{ role: 'user', content: 'consult the advisor' }],
+  }, { apiKey: COOKIE, sessionId: 'sess-1' });
+  assert.equal((await waitForTerminal(stream)).type, 'done');
+  assert.equal(payloads[0].params.last_backend_uuid, null);
+  assert.equal(payloads[0].query_str, 'advisor prompt\n\nconsult the advisor');
+  assert.deepEqual(store.calls.set, []);
 });
 
 test('v3 stale thread (404) retries once with a fresh thread', async () => {

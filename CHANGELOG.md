@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 - 2026-12-26
+
+- Fix thread reuse: side-channel calls sharing a Pi `sessionId` with a short synthesized context (e.g. advisor consultations) no longer overwrite the session's thread root or message count.
+- Single-turn requests now send a plain query with the system prompt folded in as a natural preface instead of the JSON envelope, so first turns read as natural language in Perplexity's UI. The JSON envelope is reserved for multi-turn stateless fallbacks.
+
 ## 0.1.0 - 2026-12-26
 
 - Native Pi provider for Perplexity: direct authenticated requests to `https://www.perplexity.ai/rest/sse/perplexity_ask`, dynamic Pro/Max model discovery from the `config/v2` catalogue.

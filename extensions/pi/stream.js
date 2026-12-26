@@ -193,14 +193,22 @@ export function createPerplexityStreamHandler({
         });
         if (!incognito && typeof options?.sessionId === 'string' && options.sessionId && threadStore) {
           const persistUuid = rootBackendUuid ?? firstBackendUuid;
+          const messageCount = Array.isArray(context?.messages) ? context.messages.length : 0;
           if (persistUuid) {
             try {
-              await threadStore.set({
-                sessionId: options.sessionId,
-                cookie: options.apiKey,
-                backendUuid: persistUuid,
-                messageCount: Array.isArray(context?.messages) ? context.messages.length : 0,
-              });
+              // Side-channel calls (e.g. advisor consultations) share the Pi
+              // sessionId but carry a short synthesized context. A shorter
+              // context must not overwrite the session's thread root or
+              // message count, or the next real turn loses its thread.
+              const existing = await threadStore.get({ sessionId: options.sessionId, cookie: options.apiKey });
+              if (!existing || messageCount >= existing.messageCount) {
+                await threadStore.set({
+                  sessionId: options.sessionId,
+                  cookie: options.apiKey,
+                  backendUuid: persistUuid,
+                  messageCount,
+                });
+              }
             } catch { /* best-effort; a failed persist only loses thread reuse */ }
           }
         }
