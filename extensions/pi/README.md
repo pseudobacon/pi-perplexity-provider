@@ -46,7 +46,7 @@ pi --provider perplexity --model auto --print 'Hello'
 
 ## Request contract
 
-- Text-only requests go to `https://www.perplexity.ai/rest/sse/perplexity_ask` using the native `query_str` and `params` envelope.
+- Requests go to `https://www.perplexity.ai/rest/sse/perplexity_ask` using the native `query_str` and `params` envelope.
 - v1 is stateless at the Pi adapter boundary: `last_backend_uuid` is `null` and upstream continuation handles are not replayed.
 - Actual tools, tool results, reasoning controls, and unsupported non-text history are rejected. Tool declaration metadata alone does not break an ordinary text turn. Stored credentials are written atomically to `auth.json` with mode `0o600` and preserve other providers; malformed `auth.json` fails closed.
 - Image uploads (v2): Pi image blocks in the latest user message are uploaded through the two-step presigned flow (`POST /rest/uploads/create_upload_url` then a multipart POST to the presigned storage URL, with presigned fields before the `file` part), and the resulting URLs are sent in `params.attachments`. Supported image types are PNG, JPEG, GIF, and WebP (max 4 per turn, 5 MiB each, 20 MiB total decoded). The session cookie is never sent to the storage host, and storage URLs must be HTTPS on the allowlisted upload host. Images in earlier turns are rejected explicitly rather than silently dropped or re-uploaded. If any upload fails, the turn fails without calling `perplexity_ask`. Pi has no non-image file content block, so arbitrary file uploads remain unsupported.
