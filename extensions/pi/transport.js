@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { normalizeCookie } from './auth.js';
+import { decodeImageBlock, uploadAttachments } from './uploads.js';
 import {
   DEFAULT_API_VERSION,
   PERPLEXITY_ORIGIN,
@@ -51,7 +52,7 @@ function textContent(content, role = 'message') {
       unsupported('UNSUPPORTED_CONTENT', `Perplexity text v1 cannot serialize ${role} content`);
     }
     if (part.type === 'image') {
-      unsupported('UNSUPPORTED_ATTACHMENT', 'Perplexity text v1 does not support image attachments');
+      unsupported('UNSUPPORTED_ATTACHMENT', 'Perplexity image uploads are only supported in the latest user message');
     }
     if (part.type === 'toolCall') {
       unsupported('UNSUPPORTED_TOOLS', 'Perplexity text v1 does not support tool calls or tool results');
@@ -119,50 +120,89 @@ function foldSystemPrompt(messages, getCurrentSystemPrompt) {
     .join('\n\n');
 }
 
+/** Parse the final user message: text parts plus image attachments. */
+function parseFinalTurn(message) {
+  const content = message.content;
+  if (typeof content === 'string') return { text: content, attachments: [] };
+  if (!Array.isArray(content)) {
+    if (content === undefined || content === null) return { text: '', attachments: [] };
+    unsupported('UNSUPPORTED_CONTENT', 'Perplexity cannot serialize user content');
+  }
+  const parts = [];
+  const attachments = [];
+  for (const part of content) {
+    if (typeof part === 'string') { parts.push(part); continue; }
+    if (!part || typeof part !== 'object' || Array.isArray(part)) {
+      unsupported('UNSUPPORTED_CONTENT', 'Perplexity cannot serialize user content blocks');
+    }
+    if (part.type === 'image') {
+      attachments.push(decodeImageBlock(part, attachments.length + 1));
+      continue;
+    }
+    if (part.type === 'toolCall') {
+      unsupported('UNSUPPORTED_TOOLS', 'Perplexity does not support tool calls or tool results');
+    }
+    if (part.type !== 'text' || typeof part.text !== 'string') {
+      unsupported('UNSUPPORTED_CONTENT', `Perplexity cannot serialize user ${part.type ?? 'content'} blocks`);
+    }
+    parts.push(part.text);
+  }
+  return { text: parts.join('\n'), attachments };
+}
+
 function normalizeTranscript(context, getCurrentSystemPrompt) {
   if (!context || !Array.isArray(context.messages)) {
-    unsupported('TRANSCRIPT_INVALID', 'Perplexity text v1 requires a normalized Pi transcript');
+    unsupported('TRANSCRIPT_INVALID', 'Perplexity requires a normalized Pi transcript');
   }
   const messages = context.messages;
   assertNoToolActivity(messages);
   const systemPrompt = foldSystemPrompt(messages, getCurrentSystemPrompt);
+  // The final non-system message is the only turn that may carry images.
+  let finalIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]?.role !== 'system') { finalIndex = index; break; }
+  }
   const turns = [];
-
-  for (const message of messages) {
+  let attachments = [];
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
     if (!message || typeof message !== 'object') {
-      unsupported('TRANSCRIPT_INVALID', 'Perplexity text v1 received an invalid transcript message');
+      unsupported('TRANSCRIPT_INVALID', 'Perplexity received an invalid transcript message');
     }
     if (message.role === 'system') continue;
     if (message.role !== 'user' && message.role !== 'assistant') {
-      unsupported('UNSUPPORTED_CONTENT', `Perplexity text v1 cannot serialize ${message.role ?? 'unknown'} messages`);
+      unsupported('UNSUPPORTED_CONTENT', `Perplexity cannot serialize ${message.role ?? 'unknown'} messages`);
+    }
+    if (index === finalIndex) {
+      if (message.role !== 'user') {
+        unsupported('EMPTY_QUERY', 'Perplexity requires a final user message');
+      }
+      const parsed = parseFinalTurn(message);
+      attachments = parsed.attachments;
+      if (!parsed.text && attachments.length === 0) {
+        unsupported('EMPTY_QUERY', 'Perplexity requires a non-empty final user message');
+      }
+      turns.push({ role: 'user', content: parsed.text });
+      continue;
     }
     const text = textContent(message.content, message.role);
-    // Empty messages carry no text to preserve. In particular, declaration-only
-    // system messages never enter this loop; empty user turns are rejected below.
     if (!text) continue;
     turns.push({ role: message.role, content: text });
   }
 
   if (turns.length === 0 || turns.at(-1).role !== 'user') {
-    unsupported('EMPTY_QUERY', 'Perplexity text v1 requires a non-empty final user message');
+    unsupported('EMPTY_QUERY', 'Perplexity requires a non-empty final user message');
   }
   const query = turns.at(-1).content;
-  if (!query.trim()) {
-    unsupported('EMPTY_QUERY', 'Perplexity text v1 requires a non-empty final user message');
+  if (!query.trim() && attachments.length === 0) {
+    unsupported('EMPTY_QUERY', 'Perplexity requires a non-empty final user message');
   }
   if (query.length > MAX_QUERY_CHARACTERS) {
     unsupported('CONTEXT_LENGTH_EXCEEDED', `Perplexity conversation exceeds ${MAX_QUERY_CHARACTERS} characters`);
   }
-  const history = turns.slice(0, -1);
-  // Plain string when there is nothing to annotate: the object form is only
-  // needed when instructions or history must travel with the query. This
-  // keeps single-turn web sessions readable without changing the stateless
-  // contract (last_backend_uuid stays null).
+  const history = turns.slice(0, -1).filter((turn) => turn.content);
   if (!systemPrompt && history.length === 0) {
-    if (query.length > MAX_QUERY_CHARACTERS) {
-      unsupported('CONTEXT_LENGTH_EXCEEDED', `Perplexity conversation exceeds ${MAX_QUERY_CHARACTERS} characters`);
-    }
-    return query;
+    return { query, attachments };
   }
   const serialized = { query };
   if (systemPrompt) serialized.instructions = [systemPrompt];
@@ -171,11 +211,16 @@ function normalizeTranscript(context, getCurrentSystemPrompt) {
   if (queryString.length > MAX_QUERY_CHARACTERS) {
     unsupported('CONTEXT_LENGTH_EXCEEDED', `Perplexity conversation exceeds ${MAX_QUERY_CHARACTERS} characters`);
   }
-  return queryString;
+  return { query: queryString, attachments };
 }
 
 /** Convert a normalized Pi transcript to the native endpoint's JSON-string query. */
 export function serializeTranscript(context, { getCurrentSystemPrompt } = {}) {
+  return normalizeTranscript(context, getCurrentSystemPrompt).query;
+}
+
+/** Like serializeTranscript, but also returns latest-turn image attachments. */
+export function serializeTranscriptWithAttachments(context, { getCurrentSystemPrompt } = {}) {
   return normalizeTranscript(context, getCurrentSystemPrompt);
 }
 
@@ -218,16 +263,20 @@ export function upstreamModelId(model) {
 export function buildAskPayload(model, query, {
   env = process.env,
   uuid = randomUUID,
+  attachments = [],
 } = {}) {
-  if (typeof query !== 'string' || !query) {
+  if (typeof query !== 'string' || (!query && attachments.length === 0)) {
     throw transportError('Perplexity query must be a non-empty string', 'PAYLOAD_INVALID');
+  }
+  if (!Array.isArray(attachments) || attachments.some((url) => typeof url !== 'string' || !url)) {
+    throw transportError('Perplexity attachments must be uploaded URL strings', 'PAYLOAD_INVALID');
   }
   const modelPreference = upstreamModelId(model);
   const version = apiVersion(env);
   return {
     query_str: query,
     params: {
-      attachments: [],
+      attachments: [...attachments],
       frontend_context_uuid: uuid(),
       frontend_uuid: uuid(),
       is_incognito: false,
@@ -347,8 +396,18 @@ export async function openAskStream({
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('A fetch implementation is required');
   const normalizedOrigin = normalizeOrigin(origin);
-  const query = serializeTranscript(context, { getCurrentSystemPrompt });
-  let payload = buildAskPayload(model, query, { env, uuid });
+  const { query, attachments } = serializeTranscriptWithAttachments(context, { getCurrentSystemPrompt });
+  const attachmentUrls = attachments.length > 0
+    ? await uploadAttachments(attachments, {
+      cookie,
+      fetch: fetchImpl,
+      env,
+      origin: normalizedOrigin,
+      signal,
+      timeoutMs,
+    })
+    : [];
+  let payload = buildAskPayload(model, query, { env, uuid, attachments: attachmentUrls });
   if (typeof onPayload === 'function') {
     const replacement = await onPayload(payload, model);
     if (replacement !== undefined) payload = replacement;
@@ -357,10 +416,11 @@ export async function openAskStream({
     || typeof payload.query_str !== 'string' || !payload.params || typeof payload.params !== 'object') {
     throw transportError('Perplexity request payload is invalid', 'PAYLOAD_INVALID');
   }
-  // Instrumentation must not be able to smuggle attachments/tool fields into
-  // the text-only wire contract. Native extension fields are allowed.
-  if (Array.isArray(payload.params.attachments) && payload.params.attachments.length > 0) {
-    throw transportError('Perplexity text v1 does not support attachments', 'UNSUPPORTED_ATTACHMENT');
+  // Instrumentation must not be able to smuggle un-uploaded attachments or
+  // tool fields into the wire contract. Native extension fields are allowed.
+  if (Array.isArray(payload.params.attachments)
+    && JSON.stringify(payload.params.attachments) !== JSON.stringify(attachmentUrls)) {
+    throw transportError('Perplexity attachments must come from uploaded image attachments', 'UNSUPPORTED_ATTACHMENT');
   }
   for (const key of ['tools', 'tool_choice', 'functions', 'function_call']) {
     if (payload.params[key] !== undefined && payload.params[key] !== null && payload.params[key] !== false) {

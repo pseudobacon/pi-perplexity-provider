@@ -18,6 +18,7 @@
     "origin.js",
     "stream.js",
     "transport.js",
+    "uploads.js",
     "README.md"
   ],
   "engines": {

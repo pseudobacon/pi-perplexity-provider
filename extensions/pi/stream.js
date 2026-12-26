@@ -53,7 +53,7 @@ function assertSupportedOptions(options) {
     throw transportError('Perplexity text v1 does not support tool declarations in request options', 'UNSUPPORTED_TOOLS');
   }
   if ((options?.attachments?.length ?? 0) > 0 || (options?.images?.length ?? 0) > 0) {
-    throw transportError('Perplexity text v1 does not support attachments', 'UNSUPPORTED_ATTACHMENT');
+    throw transportError('Perplexity does not support request-level attachments; send images in the latest user message', 'UNSUPPORTED_ATTACHMENT');
   }
   if (options?.reasoning !== undefined && options?.reasoning !== null && options.reasoning !== 'off') {
     throw transportError('Perplexity text v1 does not support reasoning controls. Set reasoning to default/off and choose a *thinking model ID (for example, geminineonthinking) instead.', 'UNSUPPORTED_REASONING');

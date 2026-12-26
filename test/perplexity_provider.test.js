@@ -30,7 +30,14 @@ import {
   consumeAskStream,
   openAskStream,
   serializeTranscript,
+  serializeTranscriptWithAttachments,
 } from '../extensions/pi/transport.js';
+import {
+  decodeImageBlock,
+  uploadAttachment,
+  uploadAttachments,
+  validateStorageUrl,
+} from '../extensions/pi/uploads.js';
 import {
   CONFIG_V1,
   CONFIG_V2,
@@ -689,4 +696,143 @@ test('registerPerplexityExtension registers the provider with Pi', () => {
   assert.equal(registered.length, 1);
   assert.equal(registered[0], provider);
   assert.equal(provider.id, 'perplexity');
+});
+
+const PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z/CwAAXAQAoBPMW/igAAAABJRU5ErkJggg==';
+
+function uploadFetch({ presignStatus = 200, storageStatus = 204, presignBody, bucketHost = 'ppl-ai-file-upload.s3.amazonaws.com' } = {}) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url, init });
+    if (String(url).includes('/rest/uploads/create_upload_url')) {
+      if (presignStatus !== 200) return new Response('nope', { status: presignStatus });
+      return jsonResponse(presignBody ?? {
+        fields: { key: 'fixture-key', acl: 'private', 'Content-Type': 'image/png' },
+        s3_bucket_url: `https://${bucketHost}/`,
+        s3_object_url: `https://${bucketHost}/web/direct-files/attachments/fixture.png`,
+      });
+    }
+    return new Response(storageStatus === 204 ? null : '', { status: storageStatus });
+  };
+  return { fetch, calls };
+}
+
+test('decodeImageBlock validates MIME, base64, and size', () => {
+  const decoded = decodeImageBlock({ type: 'image', data: PNG_1X1, mimeType: 'image/png' }, 2);
+  assert.equal(decoded.filename, 'image-2.png');
+  assert.equal(decoded.mimeType, 'image/png');
+  assert.ok(decoded.bytes.length > 0);
+  assert.throws(() => decodeImageBlock({ type: 'image', data: PNG_1X1, mimeType: 'image/bmp' }), /unsupported image type/);
+  assert.throws(() => decodeImageBlock({ type: 'image', data: 'not base64!!', mimeType: 'image/png' }), /invalid base64/);
+  assert.throws(() => decodeImageBlock({ type: 'image', data: `data:image/png;base64,${PNG_1X1}`, mimeType: 'image/png' }), /invalid base64/);
+});
+
+test('validateStorageUrl requires HTTPS allowlisted hosts', () => {
+  assert.equal(
+    validateStorageUrl('https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/x.png'),
+    'https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/x.png',
+  );
+  assert.throws(() => validateStorageUrl('https://evil.example.com/x'), /unexpected host/);
+  assert.throws(() => validateStorageUrl('http://ppl-ai-file-upload.s3.amazonaws.com/x'), /non-HTTPS/);
+  assert.throws(() => validateStorageUrl('https://user:pass@ppl-ai-file-upload.s3.amazonaws.com/x'), /embedded credentials/);
+  assert.throws(() => validateStorageUrl('https://127.0.0.1/x'), /private or loopback/);
+});
+
+test('uploadAttachment presigns, posts fields before file, and never sends the cookie to storage', async () => {
+  const { fetch, calls } = uploadFetch();
+  const url = await uploadAttachment({
+    attachment: decodeImageBlock({ type: 'image', data: PNG_1X1, mimeType: 'image/png' }, 1),
+    cookie: COOKIE,
+    fetch,
+    env: {},
+  });
+  assert.equal(url, 'https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/fixture.png');
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].url.includes('/rest/uploads/create_upload_url?version=2.18&source=default'));
+  const presignBody = JSON.parse(calls[0].init.body);
+  assert.equal(presignBody.content_type, 'image/png');
+  assert.equal(presignBody.force_image, true);
+  assert.equal(presignBody.filename, 'image-1.png');
+  assert.equal(presignBody.file_size, Buffer.from(PNG_1X1, 'base64').length);
+  assert.equal(calls[0].init.headers.cookie, COOKIE);
+  assert.equal(calls[1].init.headers?.cookie, undefined);
+  assert.ok(calls[1].init.body instanceof FormData);
+  assert.deepEqual([...calls[1].init.body.keys()], ['key', 'acl', 'Content-Type', 'file']);
+});
+
+test('uploadAttachment rejects non-JSON presign responses and HTTP errors without leaking bodies', async () => {
+  const html = uploadFetch();
+  html.fetch = async (url) => String(url).includes('/rest/uploads/')
+    ? new Response('<html>secret</html>', { status: 200, headers: { 'content-type': 'text/html' } })
+    : new Response('', { status: 204 });
+  await assert.rejects(
+    () => uploadAttachment({ attachment: decodeImageBlock({ type: 'image', data: PNG_1X1, mimeType: 'image/png' }), cookie: COOKIE, fetch: html.fetch, env: {} }),
+    (error) => error.code === 'UPLOAD_CONTENT_TYPE' && !/secret/.test(error.message),
+  );
+  const failing = uploadFetch({ presignStatus: 500 });
+  await assert.rejects(
+    () => uploadAttachment({ attachment: decodeImageBlock({ type: 'image', data: PNG_1X1, mimeType: 'image/png' }), cookie: COOKIE, fetch: failing.fetch, env: {} }),
+    (error) => error.code === 'UPLOAD_HTTP' && error.status === 500,
+  );
+});
+
+test('serializeTranscriptWithAttachments only allows images in the latest user turn', () => {
+  const { query, attachments } = serializeTranscriptWithAttachments({
+    messages: [
+      { role: 'user', content: 'hello' },
+      { role: 'user', content: [{ type: 'text', text: 'describe this' }, { type: 'image', data: PNG_1X1, mimeType: 'image/png' }] },
+    ],
+  });
+  assert.equal(JSON.parse(query).query, 'describe this');
+  assert.equal(attachments.length, 1);
+  assert.equal(attachments[0].filename, 'image-1.png');
+  assert.throws(
+    () => serializeTranscriptWithAttachments({
+      messages: [
+        { role: 'user', content: [{ type: 'image', data: PNG_1X1, mimeType: 'image/png' }] },
+        { role: 'user', content: 'second turn' },
+      ],
+    }),
+    /latest user message/,
+  );
+});
+
+test('openAskStream uploads latest-turn images before asking and fails without asking on upload failure', async () => {
+  const seen = [];
+  const { fetch: uploadFetchImpl } = uploadFetch();
+  const fetch = async (url, init = {}) => {
+    seen.push(String(url));
+    if (String(url).includes('/rest/uploads/') || String(url).startsWith('https://ppl-ai-file-upload')) {
+      return uploadFetchImpl(url, init);
+    }
+    const payload = JSON.parse(init.body);
+    assert.deepEqual(payload.params.attachments, ['https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/fixture.png']);
+    return sseResponse(SSE_TEXT_STREAM);
+  };
+  const result = await consumeAskStream({
+    request: await openAskStream({
+      model: { id: 'auto' },
+      context: { messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }, { type: 'image', data: PNG_1X1, mimeType: 'image/png' }] }] },
+      cookie: COOKIE,
+      fetch,
+      env: {},
+    }),
+  });
+  assert.equal(result.answer, 'Hello world');
+  assert.ok(seen.some((url) => url.includes('/rest/uploads/create_upload_url')));
+  assert.ok(seen.some((url) => url.includes('/rest/sse/perplexity_ask')));
+
+  const failingFetch = async (url) => String(url).includes('/rest/uploads/')
+    ? new Response('nope', { status: 500 })
+    : sseResponse(SSE_TEXT_STREAM);
+  await assert.rejects(
+    () => openAskStream({
+      model: { id: 'auto' },
+      context: { messages: [{ role: 'user', content: [{ type: 'image', data: PNG_1X1, mimeType: 'image/png' }] }] },
+      cookie: COOKIE,
+      fetch: failingFetch,
+      env: {},
+    }),
+    (error) => error.code === 'UPLOAD_HTTP',
+  );
 });

@@ -82,8 +82,8 @@ export function mapModel(model, {
     api: apiId,
     provider: providerId,
     baseUrl: normalizeOrigin(baseUrl),
-    // v1 is deliberately text-only even if upstream metadata advertises images.
-    input: ['text'],
+    // v2 accepts Pi image blocks in the latest user turn (image-only uploads).
+    input: ['text', 'image'],
     contextWindow: positiveInteger(model.contextLength ?? model.context_length, DEFAULT_CONTEXT_WINDOW),
     maxTokens: positiveInteger(model.maxTokens ?? model.max_output_tokens, DEFAULT_MAX_TOKENS),
     reasoning: false,

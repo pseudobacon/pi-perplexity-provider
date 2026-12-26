@@ -36,7 +36,7 @@ Never commit or print session cookies.
 
 The provider is written for Pro or Max accounts. Free or unauthenticated sessions fail closed during catalogue discovery.
 
-The always-available `auto` model maps to upstream `pplx_pro`. Dynamic discovery uses the authenticated native `config_schema: "v2"` catalogue and exposes every eligible `search`-mode picker slot available to the account tier, including both `non_reasoning_model` and `reasoning_model` entries. Non-search modes, attachments, and Pi-facing reasoning controls are not advertised or forwarded; selecting a reasoning variant sends that upstream thinking model preference. If a reasoning control is set, use default/off reasoning and pick a `*thinking` model ID instead.
+The always-available `auto` model maps to upstream `pplx_pro`. Dynamic discovery uses the authenticated native `config_schema: "v2"` catalogue and exposes every eligible `search`-mode picker slot available to the account tier, including both `non_reasoning_model` and `reasoning_model` entries. Non-search modes and Pi-facing reasoning controls are not advertised or forwarded; selecting a reasoning variant sends that upstream thinking model preference. If a reasoning control is set, use default/off reasoning and pick a `*thinking` model ID instead. Models advertise `input: ["text", "image"]`.
 
 Select a model with `/model`, or use:
 
@@ -48,8 +48,8 @@ pi --provider perplexity --model auto --print 'Hello'
 
 - Text-only requests go to `https://www.perplexity.ai/rest/sse/perplexity_ask` using the native `query_str` and `params` envelope.
 - v1 is stateless at the Pi adapter boundary: `last_backend_uuid` is `null` and upstream continuation handles are not replayed.
-- Actual tools, tool results, attachments/images, reasoning controls, and unsupported non-text history are rejected. Tool declaration metadata alone does not break an ordinary text turn. Stored credentials are written atomically to `auth.json` with mode `0o600` and preserve other providers; malformed `auth.json` fails closed.
-- File uploads are a deferred v2 feature. v1 always sends `attachments: []`; the Perplexity web two-step presigned upload flow (`/rest/uploads/create_upload_url` then storage POST) is not implemented.
+- Actual tools, tool results, reasoning controls, and unsupported non-text history are rejected. Tool declaration metadata alone does not break an ordinary text turn. Stored credentials are written atomically to `auth.json` with mode `0o600` and preserve other providers; malformed `auth.json` fails closed.
+- Image uploads (v2): Pi image blocks in the latest user message are uploaded through the two-step presigned flow (`POST /rest/uploads/create_upload_url` then a multipart POST to the presigned storage URL, with presigned fields before the `file` part), and the resulting URLs are sent in `params.attachments`. Supported image types are PNG, JPEG, GIF, and WebP (max 4 per turn, 5 MiB each, 20 MiB total decoded). The session cookie is never sent to the storage host, and storage URLs must be HTTPS on the allowlisted upload host. Images in earlier turns are rejected explicitly rather than silently dropped or re-uploaded. If any upload fails, the turn fails without calling `perplexity_ask`. Pi has no non-image file content block, so arbitrary file uploads remain unsupported.
 - Cookie-bearing requests use the exact Perplexity HTTPS origin (loopback HTTP is only for isolated test doubles), reject redirects, and validate response content types before reading bodies.
 - Errors are fixed and sanitized; upstream response bodies and cookie values are not included in errors.
 
