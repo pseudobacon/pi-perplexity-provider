@@ -127,6 +127,9 @@ function validatePresignInfo(info) {
   if (!info || typeof info !== 'object' || Array.isArray(info)) {
     throw uploadError('Perplexity upload returned an invalid response', 'UPLOAD_INVALID');
   }
+  if (info.rate_limited === true) {
+    throw uploadError('Perplexity upload is rate limited', 'UPLOAD_RATE_LIMITED');
+  }
   const fields = info.fields;
   if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
     throw uploadError('Perplexity upload returned invalid presigned fields', 'UPLOAD_INVALID');

@@ -4,6 +4,9 @@ import { homedir as defaultHomedir } from 'node:os';
 import { join } from 'node:path';
 import { normalizeCookie } from './auth.js';
 import { providerError } from './errors.js';
+import { fetchAccountTier, fetchRateLimit, formatQuotaDisplay } from './quota.js';
+import { normalizeOrigin } from './origin.js';
+import { PERPLEXITY_ORIGIN } from './catalogue.js';
 
 export const PROVIDER_ID = 'perplexity';
 
@@ -228,6 +231,30 @@ export function formatConfigStatus(status) {
   return lines.join('\n');
 }
 
+/** Resolve a usable cookie for command handlers: stored credential first, then env. */
+async function resolveCommandCookie({ env = process.env, homedir = defaultHomedir, readFile = defaultReadFile } = {}) {
+  try {
+    const data = await readAuthFile(authPathFor({ env, homedir }), readFile);
+    const entry = data[PROVIDER_ID] && typeof data[PROVIDER_ID] === 'object' && !Array.isArray(data[PROVIDER_ID]) ? data[PROVIDER_ID] : null;
+    if (entry) {
+      if (typeof entry.key === 'string' && entry.key.trim()) return normalizeCookie(entry.key);
+      if (typeof entry.apiKey === 'string' && entry.apiKey.trim()) return normalizeCookie(entry.apiKey);
+      const storedEnv = entry.env && typeof entry.env === 'object' ? entry.env : {};
+      if (typeof storedEnv.PPLX_COOKIE === 'string' && storedEnv.PPLX_COOKIE.trim()) return normalizeCookie(storedEnv.PPLX_COOKIE);
+      if (typeof storedEnv.PPLX_COOKIE_FILE === 'string' && storedEnv.PPLX_COOKIE_FILE.trim()) {
+        return normalizeCookie(await readFile(storedEnv.PPLX_COOKIE_FILE, 'utf8'));
+      }
+    }
+  } catch {
+    // Fall through to ambient env values.
+  }
+  if (typeof env.PPLX_COOKIE === 'string' && env.PPLX_COOKIE.trim()) return normalizeCookie(env.PPLX_COOKIE);
+  if (typeof env.PPLX_COOKIE_FILE === 'string' && env.PPLX_COOKIE_FILE.trim()) {
+    return normalizeCookie(await readFile(env.PPLX_COOKIE_FILE, 'utf8'));
+  }
+  return undefined;
+}
+
 export function registerPerplexityCommands(pi, dependencies = {}) {
   if (typeof pi?.registerCommand !== 'function') return false;
   const deps = {
@@ -327,6 +354,33 @@ export function registerPerplexityCommands(pi, dependencies = {}) {
       if (choice === 'Show status') {
         const severity = status.activeValid ? 'info' : status.activeConfigured ? 'error' : 'warning';
         ctx.ui.notify(formatConfigStatus(status), severity);
+      }
+    },
+  });
+
+  pi.registerCommand('perplexity-quota', {
+    description: 'Show remaining Perplexity query budget from /rest/rate-limit',
+    handler: async (_args, ctx) => {
+      if (!ctx?.ui || typeof ctx.ui.notify !== 'function') return;
+      const fetchImpl = dependencies.fetch ?? globalThis.fetch;
+      let cookie;
+      try {
+        cookie = await resolveCommandCookie(deps);
+      } catch {
+        ctx.ui.notify('Unable to resolve Perplexity credential for quota check', 'error');
+        return;
+      }
+      if (!cookie) {
+        ctx.ui.notify('No Perplexity session cookie is configured. Run /perplexity-login or set PPLX_COOKIE.', 'warning');
+        return;
+      }
+      const origin = deps.env.PPLX_ORIGIN ? normalizeOrigin(deps.env.PPLX_ORIGIN) : PERPLEXITY_ORIGIN;
+      try {
+        const { remaining } = await fetchRateLimit({ cookie, fetch: fetchImpl, env: deps.env, origin });
+        const accountTier = await fetchAccountTier({ cookie, fetch: fetchImpl, env: deps.env, origin });
+        ctx.ui.notify(formatQuotaDisplay({ remaining, accountTier }), remaining === 0 ? 'warning' : 'info');
+      } catch {
+        ctx.ui.notify('Unable to fetch Perplexity quota', 'error');
       }
     },
   });

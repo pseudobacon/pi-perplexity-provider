@@ -504,7 +504,7 @@ test('formatConfigStatus leads with the effective source and hides unset validit
 test('perplexity commands register login and config handlers', () => {
   const registered = [];
   assert.equal(registerPerplexityCommands({ registerCommand: (name, definition) => registered.push({ name, ...definition }) }), true);
-  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config']);
+  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota']);
   assert.match(registered[0].description, /session cookie/);
   assert.match(registered[1].description, /configuration/);
 });
@@ -835,4 +835,34 @@ test('openAskStream uploads latest-turn images before asking and fails without a
     }),
     (error) => error.code === 'UPLOAD_HTTP',
   );
+});
+
+test('fetchRateLimit returns remaining and rejects invalid responses', async () => {
+  const { fetchRateLimit, formatQuotaDisplay } = await import('../extensions/pi/quota.js');
+  assert.equal((await fetchRateLimit({ cookie: COOKIE, fetch: async () => jsonResponse({ remaining: 42 }), env: {} })).remaining, 42);
+  assert.match(formatQuotaDisplay({ remaining: 42, accountTier: 'pro' }), /Remaining queries: 42/);
+  assert.match(formatQuotaDisplay({ remaining: 42 }), /Reset window is not reported/);
+  await assert.rejects(
+    () => fetchRateLimit({ cookie: COOKIE, fetch: async () => jsonResponse({ remaining: '42' }), env: {} }),
+    (error) => error.code === 'QUOTA_INVALID',
+  );
+  await assert.rejects(
+    () => fetchRateLimit({ cookie: COOKIE, fetch: async () => new Response('nope', { status: 403 }), env: {} }),
+    (error) => error.code === 'AUTH_EXPIRED',
+  );
+  await assert.rejects(
+    () => fetchRateLimit({ cookie: COOKIE, fetch: async () => new Response('<html>x</html>', { status: 200, headers: { 'content-type': 'text/html' } }), env: {} }),
+    (error) => error.code === 'UPSTREAM_CONTENT_TYPE',
+  );
+});
+
+test('uploadAttachment rejects rate_limited presign responses before storage', async () => {
+  const { fetch, calls } = uploadFetch({
+    presignBody: { rate_limited: true, fields: {}, s3_bucket_url: 'https://ppl-ai-file-upload.s3.amazonaws.com/', s3_object_url: 'https://ppl-ai-file-upload.s3.amazonaws.com/x.png' },
+  });
+  await assert.rejects(
+    () => uploadAttachment({ attachment: decodeImageBlock({ type: 'image', data: PNG_1X1, mimeType: 'image/png' }), cookie: COOKIE, fetch, env: {} }),
+    (error) => error.code === 'UPLOAD_RATE_LIMITED',
+  );
+  assert.equal(calls.length, 1);
 });

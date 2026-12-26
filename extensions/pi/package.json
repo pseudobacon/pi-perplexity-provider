@@ -19,6 +19,7 @@
     "stream.js",
     "transport.js",
     "uploads.js",
+    "quota.js",
     "README.md"
   ],
   "engines": {
