@@ -21,6 +21,7 @@
     "uploads.js",
     "quota.js",
     "threads.js",
+    "clearChats.js",
     "README.md"
   ],
   "engines": {

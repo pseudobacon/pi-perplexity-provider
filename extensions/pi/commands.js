@@ -8,6 +8,7 @@ import { fetchAccountTier, fetchRateLimit, formatQuotaDisplay } from './quota.js
 import { normalizeOrigin } from './origin.js';
 import { PERPLEXITY_ORIGIN } from './catalogue.js';
 import { createThreadStore } from './threads.js';
+import { clearTrackedChats, formatClearChatsResult } from './clearChats.js';
 
 export const PROVIDER_ID = 'perplexity';
 
@@ -401,6 +402,41 @@ export function registerPerplexityCommands(pi, dependencies = {}) {
         ctx.ui.notify(removed ? 'Perplexity thread for this session cleared' : 'No Perplexity thread stored for this session', 'info');
       } catch {
         ctx.ui.notify('Unable to clear Perplexity thread mapping', 'error');
+      }
+    },
+  });
+
+  pi.registerCommand('perplexity-clear-chats', {
+    description: 'Preview or delete tracked Perplexity threads for this account (use --confirm to delete)',
+    handler: async (args, ctx) => {
+      if (!ctx?.ui || typeof ctx.ui.notify !== 'function') return;
+      const confirm = String(args ?? '').trim().split(/\s+/).includes('--confirm');
+      let cookie;
+      try {
+        cookie = await resolveCommandCookie(deps);
+      } catch {
+        ctx.ui.notify('Unable to resolve Perplexity credential for clear-chats', 'error');
+        return;
+      }
+      if (!cookie) {
+        ctx.ui.notify('No Perplexity session cookie is configured. Run /perplexity-login or set PPLX_COOKIE.', 'warning');
+        return;
+      }
+      const origin = deps.env.PPLX_ORIGIN ? normalizeOrigin(deps.env.PPLX_ORIGIN) : PERPLEXITY_ORIGIN;
+      try {
+        const store = dependencies.threadStore ?? createThreadStore({ env: deps.env, homedir: deps.homedir, readFile: deps.readFile, mkdir: deps.mkdir, writeFile: deps.writeFile, rename: deps.rename, unlink: deps.unlink });
+        const result = await clearTrackedChats({
+          cookie,
+          fetch: dependencies.fetch ?? globalThis.fetch,
+          env: deps.env,
+          origin,
+          store,
+          confirm,
+          currentSessionId: ctx.sessionManager?.getSessionId?.(),
+        });
+        ctx.ui.notify(formatClearChatsResult(result), confirm ? 'info' : 'warning');
+      } catch {
+        ctx.ui.notify('Unable to clear Perplexity chats', 'error');
       }
     },
   });

@@ -92,6 +92,30 @@ export function createThreadStore({
       };
       await writeStore(path, prune(data), deps);
     },
+    async list({ cookie } = {}) {
+      const accountKey = accountKeyFor(cookie);
+      if (!accountKey) return [];
+      const data = await readStore(path, readFile);
+      const prefix = `${accountKey}:`;
+      return Object.entries(data)
+        .filter(([key, entry]) => key.startsWith(prefix) && typeof entry?.backendUuid === 'string' && entry.backendUuid)
+        .map(([key, entry]) => ({
+          sessionId: key.slice(prefix.length),
+          backendUuid: entry.backendUuid,
+          messageCount: Number.isSafeInteger(entry.messageCount) ? entry.messageCount : 0,
+        }));
+    },
+    async remove({ sessionId, cookie } = {}) {
+      if (typeof sessionId !== 'string' || !sessionId) return false;
+      const accountKey = accountKeyFor(cookie);
+      if (!accountKey) return false;
+      const data = await readStore(path, readFile);
+      const key = entryKey(accountKey, sessionId);
+      if (!data[key]) return false;
+      delete data[key];
+      await writeStore(path, prune(data), deps);
+      return true;
+    },
     async clear({ sessionId } = {}) {
       if (typeof sessionId !== 'string' || !sessionId) return false;
       const data = await readStore(path, readFile);

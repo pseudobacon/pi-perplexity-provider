@@ -25,6 +25,7 @@ import {
 } from '../extensions/pi/provider.js';
 import { createPerplexityStreamHandler } from '../extensions/pi/stream.js';
 import { accountKeyFor, createThreadStore } from '../extensions/pi/threads.js';
+import { clearTrackedChats, formatClearChatsResult } from '../extensions/pi/clearChats.js';
 import {
   askHeaders,
   buildAskPayload,
@@ -505,7 +506,7 @@ test('formatConfigStatus leads with the effective source and hides unset validit
 test('perplexity commands register login and config handlers', () => {
   const registered = [];
   assert.equal(registerPerplexityCommands({ registerCommand: (name, definition) => registered.push({ name, ...definition }) }), true);
-  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota', 'perplexity-clear']);
+  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota', 'perplexity-clear', 'perplexity-clear-chats']);
   assert.match(registered[0].description, /session cookie/);
   assert.match(registered[1].description, /configuration/);
 });
@@ -991,4 +992,70 @@ test('thread store namespaces by account hash and recovers from corrupt JSON', a
   await store.set({ sessionId: 's1', cookie: 'cookie-a', backendUuid: 'root-a2', messageCount: 2 });
   assert.equal(await store.clear({ sessionId: 's1' }), true);
   assert.equal(await store.get({ sessionId: 's1', cookie: 'cookie-a' }), null);
+});
+
+const UUID_A = '11111111-2222-4333-8444-555555555501';
+const UUID_B = '11111111-2222-4333-8444-555555555502';
+
+function clearChatsStore(entries) {
+  const map = new Map(entries.map((e) => [`${e.sessionId}`, { ...e }]));
+  return {
+    async list() { return [...map.values()]; },
+    async remove({ sessionId }) { return map.delete(sessionId); },
+    remaining() { return [...map.keys()]; },
+  };
+}
+
+function threadFetch({ deleteStatus = 200 } = {}) {
+  const calls = [];
+  return {
+    calls,
+    fetch: async (url, init = {}) => {
+      calls.push({ url, method: init.method ?? 'GET' });
+      if (String(url).includes('delete_thread_by_entry_uuid')) {
+        return new Response('{}', { status: deleteStatus, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ entries: [{ backend_uuid: UUID_A }, { backend_uuid: UUID_B }] }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    },
+  };
+}
+
+test('clearTrackedChats previews without deleting', async () => {
+  const store = clearChatsStore([{ sessionId: 's1', backendUuid: UUID_A }]);
+  const { calls, fetch } = threadFetch();
+  const result = await clearTrackedChats({ cookie: COOKIE, fetch, env: {}, origin: 'https://www.perplexity.ai', store });
+  assert.equal(result.results[0].status, 'preview');
+  assert.equal(result.results[0].entryCount, 2);
+  assert.equal(calls.some((c) => c.method === 'DELETE'), false);
+  assert.deepEqual(store.remaining(), ['s1']);
+  assert.match(formatClearChatsResult(result), /--confirm/);
+});
+
+test('clearTrackedChats with confirm deletes via GET then DELETE and removes mapping', async () => {
+  const store = clearChatsStore([{ sessionId: 's1', backendUuid: UUID_A }]);
+  const { calls, fetch } = threadFetch();
+  const result = await clearTrackedChats({ cookie: COOKIE, fetch, env: {}, origin: 'https://www.perplexity.ai', store, confirm: true, currentSessionId: 's1' });
+  assert.equal(result.results[0].status, 'deleted');
+  assert.equal(result.results[0].current, true);
+  assert.deepEqual(calls.map((c) => c.method), ['GET', 'DELETE']);
+  assert.deepEqual(store.remaining(), []);
+});
+
+test('clearTrackedChats keeps mapping on delete failure', async () => {
+  const store = clearChatsStore([{ sessionId: 's1', backendUuid: UUID_A }]);
+  const { fetch } = threadFetch({ deleteStatus: 500 });
+  const result = await clearTrackedChats({ cookie: COOKIE, fetch, env: {}, origin: 'https://www.perplexity.ai', store, confirm: true });
+  assert.equal(result.results[0].status, 'failed');
+  assert.equal(result.stopped, true);
+  assert.deepEqual(store.remaining(), ['s1']);
+});
+
+test('clearTrackedChats skips malformed tracked ids without requesting', async () => {
+  const store = clearChatsStore([{ sessionId: 's1', backendUuid: 'not-a-uuid' }]);
+  const { calls, fetch } = threadFetch();
+  const result = await clearTrackedChats({ cookie: COOKIE, fetch, env: {}, origin: 'https://www.perplexity.ai', store, confirm: true });
+  assert.equal(result.results[0].status, 'skipped');
+  assert.equal(calls.length, 0);
 });
