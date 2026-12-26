@@ -205,14 +205,11 @@ function normalizeTranscript(context, getCurrentSystemPrompt, { continuation = f
     unsupported('CONTEXT_LENGTH_EXCEEDED', `Perplexity conversation exceeds ${MAX_QUERY_CHARACTERS} characters`);
   }
   const history = continuation ? [] : turns.slice(0, -1).filter((turn) => turn.content);
-  if (history.length === 0) {
-    // Single-turn requests stay natural language in Perplexity's UI: fold the
-    // system prompt into the query as a preface instead of the JSON envelope.
-    const prefaced = systemPrompt ? `${systemPrompt}\n\n${query}` : query;
-    if (prefaced.length > MAX_QUERY_CHARACTERS) {
-      unsupported('CONTEXT_LENGTH_EXCEEDED', `Perplexity conversation exceeds ${MAX_QUERY_CHARACTERS} characters`);
-    }
-    return { query: prefaced, attachments };
+  if (continuation || history.length === 0) {
+    // Continuations already carry upstream context, and single turns stay
+    // natural language in Perplexity's UI: send the bare query and strip the
+    // system prompt instead of prefacing or enveloping it.
+    return { query, attachments };
   }
   const serialized = { query };
   if (systemPrompt) serialized.instructions = [systemPrompt];

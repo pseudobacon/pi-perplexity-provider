@@ -267,18 +267,19 @@ test('serializeTranscript folds system prompts, preserves history, and rejects n
   );
 });
 
-test('serializeTranscript uses a plain string for single-turn requests, folding instructions into a preface', () => {
+test('serializeTranscript strips the system prompt for single-turn and continuation requests', () => {
   assert.equal(
-    serializeTranscript({ messages: [{ role: 'user', content: 'just a question' }] }, { getCurrentSystemPrompt: () => '' }),
+    serializeTranscript({ messages: [{ role: 'user', content: 'just a question' }] }, { getCurrentSystemPrompt: () => 'folded prompt' }),
     'just a question',
   );
-  assert.equal(
-    serializeTranscript(
-      { messages: [{ role: 'user', content: 'just a question' }] },
-      { getCurrentSystemPrompt: () => 'folded prompt' },
-    ),
-    'folded prompt\n\njust a question',
-  );
+  const continuation = serializeTranscriptWithAttachments({
+    messages: [
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: 'answer' },
+      { role: 'user', content: 'second' },
+    ],
+  }, { getCurrentSystemPrompt: () => 'folded prompt', continuation: true });
+  assert.equal(continuation.query, 'second');
 });
 
 test('buildAskPayload uses the native stateless envelope and mode mapping', () => {
@@ -1049,7 +1050,7 @@ test('v3 side-channel call with a short context does not clobber the session thr
   }, { apiKey: COOKIE, sessionId: 'sess-1' });
   assert.equal((await waitForTerminal(stream)).type, 'done');
   assert.equal(payloads[0].params.last_backend_uuid, null);
-  assert.equal(payloads[0].query_str, 'advisor prompt\n\nconsult the advisor');
+  assert.equal(payloads[0].query_str, 'consult the advisor');
   assert.deepEqual(store.calls.set, []);
 });
 

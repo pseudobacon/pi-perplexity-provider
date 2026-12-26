@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 - 2026-12-26
+
+- Strip the system prompt from single-turn and continuation queries instead of prefacing it; `instructions` are now only sent in the multi-turn stateless envelope fallback. Thread continuations no longer leak the harness prompt into Perplexity's UI.
+
 ## 0.1.1 - 2026-12-26
 
 - Fix thread reuse: side-channel calls sharing a Pi `sessionId` with a short synthesized context (e.g. advisor consultations) no longer overwrite the session's thread root or message count.
