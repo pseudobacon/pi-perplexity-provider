@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { providerError } from './errors.js';
 import { normalizeOrigin } from './origin.js';
 import { PERPLEXITY_ORIGIN } from './catalogue.js';
@@ -143,6 +144,109 @@ export async function clearTrackedChats({
     }
   }
   return { confirm: Boolean(confirm), stopped, results };
+}
+
+const SIDEBAR_QUERY_HASH = '6c8c89b198227c67a94f5260e5245dabe6dbfa993d8b8fba92a90650ba0547c8';
+
+export async function fetchSidebarRecents({
+  cookie,
+  fetch: fetchImpl = globalThis.fetch,
+  env = process.env,
+  origin = PERPLEXITY_ORIGIN,
+  recentFirst = 200,
+} = {}) {
+  if (typeof fetchImpl !== 'function') throw new TypeError('A fetch implementation is required');
+  const normalized = normalizeOrigin(origin);
+  const accountId = String(cookie ?? '').split(';').map((part) => part.trim()).find((part) => part.startsWith('__Host-pplx-last-active-account='))?.slice('__Host-pplx-last-active-account='.length);
+  const body = {
+    operationName: 'SidebarInitialRelayQuery',
+    variables: {
+      types: ['THREAD', 'AUTOMATION', 'ARTIFACT', 'TEAMMATE'],
+      pinsFirst: 50, projectsFirst: 10, projectsSort: 'LAST_OPENED',
+      pinnedOnly: false, includeHistory: true,
+      excludePinnedProjects: false, excludePinnedTeammates: true, excludePinnedRecents: true,
+      includeTeammates: true, includeChannelUnread: false, includeChannelNotifications: false,
+      includeProjectThreads: false, includeAnswerPreviews: false,
+      recentTypes: ['THREAD'], recentFirst,
+    },
+    extensions: { persistedQuery: { version: 1, sha256Hash: SIDEBAR_QUERY_HASH } },
+  };
+  const headers = {
+    cookie, accept: 'application/json', 'content-type': 'application/json',
+    origin: normalized, referer: `${normalized}/`,
+    'x-app-apiversion': '2.18', 'x-app-apiclient': 'default',
+    'x-perplexity-request-endpoint': `${normalized}/api/graphql`,
+    'x-perplexity-request-reason': 'graphql:SidebarInitialRelayQuery',
+    'x-perplexity-request-try-number': '1', 'x-request-id': randomUUID(),
+    ...(accountId ? { 'x-pplx-account': accountId } : {}),
+  };
+  const data = await fetchJson({
+    fetchImpl, url: `${normalized}/api/graphql`, cookie, origin: normalized,
+    init: { method: 'POST', headers, body: JSON.stringify(body) },
+    label: 'read Perplexity sidebar',
+  });
+  const edges = data?.data?.sidebar?.recents?.data?.edges;
+  if (!Array.isArray(edges)) throw providerError('Perplexity sidebar response is malformed', 'UPSTREAM_INVALID_JSON');
+  const seen = new Set();
+  const threads = [];
+  for (const edge of edges) {
+    const node = edge?.node; const obj = node?.object;
+    if (!node || typeof node.title !== 'string' || !obj || obj.__typename !== 'Thread') continue;
+    if (obj.threadIsPinned === true) continue;
+    if (!isThreadUuid(obj.contextUUID) || !isThreadUuid(obj.entryId)) continue;
+    if (seen.has(obj.contextUUID)) continue;
+    seen.add(obj.contextUUID);
+    threads.push({ title: node.title, backendUuid: obj.contextUUID, entryId: obj.entryId });
+  }
+  return threads;
+}
+
+export async function clearAllChats({
+  cookie,
+  fetch: fetchImpl = globalThis.fetch,
+  env = process.env,
+  origin = PERPLEXITY_ORIGIN,
+  store,
+  confirm = false,
+  recentFirst = 200,
+} = {}) {
+  const threads = await fetchSidebarRecents({ cookie, fetch: fetchImpl, env, origin, recentFirst });
+  const results = [];
+  let stopped = false;
+  for (const thread of threads) {
+    if (!confirm) { results.push({ ...thread, status: 'preview' }); continue; }
+    let summary;
+    try {
+      summary = await fetchThreadSummary({ backendUuid: thread.backendUuid, cookie, fetch: fetchImpl, env, origin });
+    } catch (error) {
+      if (STOP_STATUSES.has(error?.status)) stopped = true;
+      results.push({ ...thread, status: 'failed', reason: 'read failed' });
+      if (stopped) break;
+      continue;
+    }
+    try {
+      const alreadyMissing = await deleteThreadByEntryUuid({ entryBackendUuid: summary.entryBackendUuid, cookie, fetch: fetchImpl, env, origin });
+      if (store?.list && store?.remove) {
+        for (const entry of await store.list({ cookie })) {
+          if (entry.backendUuid === thread.backendUuid) await store.remove({ sessionId: entry.sessionId, cookie });
+        }
+      }
+      results.push({ ...thread, status: alreadyMissing ? 'already-missing' : 'deleted' });
+    } catch (error) {
+      if (STOP_STATUSES.has(error?.status)) stopped = true;
+      results.push({ ...thread, status: 'failed', reason: 'delete failed' });
+      if (stopped) break;
+    }
+  }
+  return { confirm: Boolean(confirm), stopped, total: threads.length, results };
+}
+
+export function formatClearAllResult({ confirm, results, stopped, total }) {
+  if (!results?.length) return 'No unpinned Perplexity threads found in the recent sidebar list.';
+  if (!confirm) return `Preview: ${results.length} unpinned Perplexity thread(s) in the recent sidebar list (up to ${total ?? results.length} returned). Re-run with --confirm to delete them upstream.`;
+  const counts = { deleted: 0, 'already-missing': 0, failed: 0 };
+  for (const result of results) counts[result.status] = (counts[result.status] ?? 0) + 1;
+  return `Deleted ${counts.deleted}, already missing ${counts['already-missing']}, failed ${counts.failed}${stopped ? ' (stopped early on an upstream error)' : ''}.`;
 }
 
 export function formatClearChatsResult({ confirm, results, stopped }) {

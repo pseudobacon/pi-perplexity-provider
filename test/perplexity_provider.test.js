@@ -25,7 +25,7 @@ import {
 } from '../extensions/pi/provider.js';
 import { createPerplexityStreamHandler } from '../extensions/pi/stream.js';
 import { accountKeyFor, createThreadStore } from '../extensions/pi/threads.js';
-import { clearTrackedChats, formatClearChatsResult } from '../extensions/pi/clearChats.js';
+import { clearAllChats, clearTrackedChats, formatClearAllResult, formatClearChatsResult } from '../extensions/pi/clearChats.js';
 import {
   askHeaders,
   buildAskPayload,
@@ -532,7 +532,7 @@ test('formatConfigStatus leads with the effective source and hides unset validit
 test('perplexity commands register login and config handlers', () => {
   const registered = [];
   assert.equal(registerPerplexityCommands({ registerCommand: (name, definition) => registered.push({ name, ...definition }) }), true);
-  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota', 'perplexity-incognito', 'perplexity-clear', 'perplexity-clear-chats']);
+  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota', 'perplexity-incognito', 'perplexity-clear', 'perplexity-clear-chats', 'perplexity-clear-all']);
   assert.match(registered[0].description, /session cookie/);
   assert.match(registered[1].description, /configuration/);
 });
@@ -1137,6 +1137,46 @@ test('clearTrackedChats keeps mapping on delete failure', async () => {
   assert.equal(result.results[0].status, 'failed');
   assert.equal(result.stopped, true);
   assert.deepEqual(store.remaining(), ['s1']);
+});
+
+function sidebarFetch() {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method ?? 'GET' });
+    if (String(url).includes('/api/graphql')) {
+      const payload = { data: { sidebar: { recents: { data: { edges: [
+        { node: { title: 'Pinned chat', object: { __typename: 'Thread', threadIsPinned: true, contextUUID: UUID_A, entryId: UUID_B } } },
+        { node: { title: 'First chat', object: { __typename: 'Thread', threadIsPinned: false, contextUUID: UUID_A, entryId: UUID_B } } },
+        { node: { title: 'Duplicate', object: { __typename: 'Thread', threadIsPinned: false, contextUUID: UUID_A, entryId: UUID_B } } },
+        { node: { title: 'Not a thread', object: { __typename: 'Automation', contextUUID: UUID_A, entryId: UUID_B } } },
+      ] } } } } };
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('delete_thread_by_entry_uuid')) {
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ entries: [{ backend_uuid: UUID_B }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  return { calls, fetch };
+}
+
+test('clearAllChats previews unpinned sidebar threads without deleting', async () => {
+  const { calls, fetch } = sidebarFetch();
+  const result = await clearAllChats({ cookie: COOKIE, fetch, env: {}, origin: 'https://www.perplexity.ai' });
+  assert.equal(result.results.length, 1);
+  assert.equal(result.results[0].status, 'preview');
+  assert.equal(result.results[0].title, 'First chat');
+  assert.equal(calls.some((c) => c.method === 'DELETE'), false);
+  assert.match(formatClearAllResult(result), /--confirm/);
+});
+
+test('clearAllChats with confirm deletes and drops matching local mappings', async () => {
+  const { calls, fetch } = sidebarFetch();
+  const store = clearChatsStore([{ sessionId: 's1', backendUuid: UUID_A }]);
+  const result = await clearAllChats({ cookie: COOKIE, fetch, env: {}, origin: 'https://www.perplexity.ai', store, confirm: true });
+  assert.equal(result.results[0].status, 'deleted');
+  assert.deepEqual(calls.map((c) => c.method), ['POST', 'GET', 'DELETE']);
+  assert.deepEqual(store.remaining(), []);
 });
 
 test('clearTrackedChats skips malformed tracked ids without requesting', async () => {
