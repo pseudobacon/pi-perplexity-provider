@@ -1,20 +1,10 @@
 # Perplexity App2API Pi provider
 
-This repository contains only a native Pi provider extension for a separately running `pplx-proxy` FastAPI service. It does not include or modify the proxy server. The extension delegates message conversion and streaming to Pi's OpenAI Chat Completions and Responses implementations; the proxy remains responsible for Perplexity requests.
-
-## Start the proxy
-
-Run your existing `pplx-proxy` service separately, using its normal Python/Docker setup. The extension defaults to:
-
-```text
-http://127.0.0.1:8892/v1
-```
-
-Set `PPLX_PROXY_URL` if the service is elsewhere. A base URL with or without `/v1` is accepted.
+This package is a native Pi provider extension for Perplexity. It talks directly to `https://www.perplexity.ai` and does not require a local proxy or proxy API key.
 
 ## Load the extension
 
-From this checkout, pass the entry point to Pi (or `pi-bolt`):
+From this checkout, pass the entry point to base Pi or Pi-Bolt:
 
 ```bash
 pi --extension ./extensions/pi/index.js
@@ -30,45 +20,45 @@ pi install ./extensions/pi
 pi-bolt install ./extensions/pi
 ```
 
-Alternatively, add the absolute entry point to your Pi extension configuration. Only load extensions from sources you trust.
+Only load extensions from sources you trust.
 
-Configure the proxy credential with one of these methods:
+## Authentication
 
-```bash
-export PPLX_PROXY_URL=http://127.0.0.1:8892
-export PPLX_PROXY_API_KEY=your-proxy-api-key
-```
+The provider uses a Perplexity session cookie. Stored Pi credentials take precedence over ambient environment values.
 
-Alternatively, run `/login pplx-proxy` in Pi and enter the proxy API key when prompted. Stored credentials take precedence over the environment. A command-line `--api-key` can also be used with `--provider pplx-proxy`.
+- Run `/perplexity-login` and paste a session cookie, cookie header, or raw `__Secure-next-auth.session-token` value. `/perplexity-config` shows whether a credential is stored and can set a cookie-file path or clear the stored credential. `/login perplexity` is also supported when the host exposes it.
+- Set `PPLX_COOKIE` to a session cookie, cookie header, JSON cookie map, or raw session token.
+- Set `PPLX_COOKIE_FILE` to a file containing one of those values. A missing, unreadable, or blank cookie file fails closed; it does not fall back to another source.
+
+Never commit or print session cookies.
+
+## Models
+
+The provider is written for Pro or Max accounts. Free or unauthenticated sessions fail closed during catalogue discovery.
+
+The always-available `auto` model maps to upstream `pplx_pro`. Dynamic discovery uses the authenticated native `config_schema: "v2"` catalogue and exposes every eligible `search`-mode picker slot available to the account tier, including both `non_reasoning_model` and `reasoning_model` entries. Non-search modes, attachments, and Pi-facing reasoning controls are not advertised or forwarded; selecting a reasoning variant sends that upstream thinking model preference. If a reasoning control is set, use default/off reasoning and pick a `*thinking` model ID instead.
 
 Select a model with `/model`, or use:
 
 ```bash
-pi --provider pplx-proxy --model auto --print 'Hello'
+pi --provider perplexity --model auto --print 'Hello'
 ```
 
-The always-valid `auto` model is available before the first catalogue request. Interactive Pi startup and opening `/model` refresh the live `/v1/models` catalogue; cached models can be reused offline. The first non-interactive `--list-models` invocation may therefore show only `auto` until a refresh has run.
+## Request contract
 
-## Upstream metadata compatibility
-
-Reasoning controls are mapped from the proxy's `thinking` and `thinking_available` fields. Upstream `pplx-proxy` may omit `thinking_available` for some legacy thinking aliases. This repository intentionally contains no proxy patch or hardcoded model fallback, so those aliases may not advertise reasoning in Pi until the proxy exposes that metadata.
-
-## Tool routing
-
-- **`PPLX_PI_TOOL_MODE=text` (default):** ordinary requests use Chat Completions. Pi's tool declarations and automatic output/cache fields are removed, so plain chat does not enter the experimental function bridge.
-- **`PPLX_PI_TOOL_MODE=auto`:** requests with active tools use Responses. Tool calls and results are converted by Pi's native Responses implementation and sent to the proxy's experimental, prompt-mediated function bridge. The proxy never executes Pi's tools; Pi executes them locally.
-- Explicit tool choice or tool history selects Responses as needed. When a stored function continuation has lost its definitions, the extension restores the declared definitions and uses `tool_choice: "none"` for replay-only history.
-
-There is no automatic fallback to successful text if the function bridge fails. Document input remains incomplete upstream, and Responses function proposals remain experimental; these limitations are inherited from the proxy.
-
-The proxy rejects custom sampling and output-limit fields. Pi's automatic output caps are stripped, but an explicitly requested unsupported limit is deliberately forwarded and returns HTTP 400 rather than being silently ignored.
+- Text-only requests go to `https://www.perplexity.ai/rest/sse/perplexity_ask` using the native `query_str` and `params` envelope.
+- v1 is stateless at the Pi adapter boundary: `last_backend_uuid` is `null` and upstream continuation handles are not replayed.
+- Actual tools, tool results, attachments/images, reasoning controls, and unsupported non-text history are rejected. Tool declaration metadata alone does not break an ordinary text turn. Stored credentials are written atomically to `auth.json` with mode `0o600` and preserve other providers; malformed `auth.json` fails closed.
+- File uploads are a deferred v2 feature. v1 always sends `attachments: []`; the Perplexity web two-step presigned upload flow (`/rest/uploads/create_upload_url` then storage POST) is not implemented.
+- Cookie-bearing requests use the exact Perplexity HTTPS origin (loopback HTTP is only for isolated test doubles), reject redirects, and validate response content types before reading bodies.
+- Errors are fixed and sanitized; upstream response bodies and cookie values are not included in errors.
 
 ## Offline tests
 
 ```bash
-node --test test/pi_provider.test.js
-# or, from the repository root:
+npm test
+# or:
 npm run test:pi
 ```
 
-The tests use fake native streams and require neither Perplexity credentials nor a running proxy. Run them from this repository's root with `npm test` or `npm run test:pi`.
+The tests use fake network implementations and offline fixtures. They do not contact Perplexity. Host loader checks and live smoke tests are separate acceptance steps and must be run explicitly.

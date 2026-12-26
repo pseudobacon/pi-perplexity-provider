@@ -1,0 +1,692 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  normalizeCookie,
+  resolveCookieCredential,
+} from '../extensions/pi/auth.js';
+import {
+  clearStoredCredential,
+  describeConfigStatus,
+  formatConfigStatus,
+  registerPerplexityCommands,
+  setStoredCookie,
+  setStoredCookieFile,
+} from '../extensions/pi/commands.js';
+import {
+  accountTierFromSession,
+  fetchDirectCatalogue,
+  mapCatalogue,
+  parseCatalogue,
+} from '../extensions/pi/catalogue.js';
+import { normalizeOrigin } from '../extensions/pi/origin.js';
+import {
+  createPerplexityProvider,
+  registerPerplexityExtension,
+} from '../extensions/pi/provider.js';
+import { createPerplexityStreamHandler } from '../extensions/pi/stream.js';
+import {
+  askHeaders,
+  buildAskPayload,
+  consumeAskStream,
+  openAskStream,
+  serializeTranscript,
+} from '../extensions/pi/transport.js';
+import {
+  CONFIG_V1,
+  CONFIG_V2,
+  CONFIG_V2_MISSING_MODEL,
+  SESSION_FREE,
+  SESSION_MAX,
+  SESSION_PRO,
+  SESSION_UNAUTHENTICATED,
+  SSE_EMPTY_STREAM,
+  SSE_ERROR_STREAM,
+  SSE_INCOMPLETE_STREAM,
+  SSE_MALFORMED_STREAM,
+  SSE_REWRITTEN_DONE_STREAM,
+  SSE_TEXT_STREAM,
+  jsonResponse,
+  sseResponse,
+} from './fixtures/perplexity.js';
+
+const COOKIE = '__Secure-next-auth.session-token=fixture-token';
+
+async function waitForTerminal(stream) {
+  for (let i = 0; i < 50; i += 1) {
+    const last = stream.events.at(-1);
+    if (last?.type === 'done' || last?.type === 'error') return last;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`stream did not terminate: ${JSON.stringify(stream.events)}`);
+}
+
+class FakeStream {
+  constructor() {
+    this.events = [];
+  }
+  push(event) {
+    this.events.push(event);
+  }
+  end() {}
+}
+
+function fakeCatalogueFetch(requests = []) {
+  return async (url, init) => {
+    requests.push({ url, init });
+    if (url.endsWith('/api/auth/session')) return jsonResponse(SESSION_PRO);
+    if (url.includes('/rest/models/config/v2')) return jsonResponse(CONFIG_V2);
+    return new Response('not found', { status: 404 });
+  };
+}
+
+test('normalizeCookie accepts raw tokens, cookie headers, and JSON maps', () => {
+  assert.equal(
+    normalizeCookie('fixture-token'),
+    '__Secure-next-auth.session-token=fixture-token',
+  );
+  assert.equal(normalizeCookie(COOKIE), COOKIE);
+  assert.equal(
+    normalizeCookie(JSON.stringify({ '__Secure-next-auth.session-token': 'abc', other: 'x' })),
+    '__Secure-next-auth.session-token=abc; other=x',
+  );
+  assert.throws(() => normalizeCookie('other=x'), /must include/);
+  assert.throws(() => normalizeCookie('  '), /required/);
+});
+
+test('cookie resolution prefers stored credentials and fails closed for cookie files', async () => {
+  const stored = await resolveCookieCredential({
+    credential: { key: 'stored-token' },
+    env: { PPLX_COOKIE: 'env-token' },
+  });
+  assert.equal(stored.cookie, '__Secure-next-auth.session-token=stored-token');
+  assert.equal(stored.source, 'stored credential');
+
+  const fromFile = await resolveCookieCredential({
+    env: { PPLX_COOKIE_FILE: '/fixture/cookie' },
+    readFile: async (path) => {
+      assert.equal(path, '/fixture/cookie');
+      return 'file-token';
+    },
+  });
+  assert.equal(fromFile.cookie, '__Secure-next-auth.session-token=file-token');
+
+  await assert.rejects(
+    resolveCookieCredential({
+      env: { PPLX_COOKIE_FILE: '/missing/cookie' },
+      readFile: async () => { throw new Error('secret read failure'); },
+    }),
+    (error) => {
+      assert.equal(error.code, 'COOKIE_FILE_READ');
+      assert.doesNotMatch(error.message, /secret read failure|\/missing\/cookie/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    resolveCookieCredential({
+      env: { PPLX_COOKIE_FILE: '/blank/cookie' },
+      readFile: async () => '   ',
+    }),
+    /required/,
+  );
+});
+
+test('origin validation allows Perplexity HTTPS and loopback test doubles only', () => {
+  assert.equal(normalizeOrigin('https://www.perplexity.ai'), 'https://www.perplexity.ai');
+  assert.equal(normalizeOrigin('http://127.0.0.1:8899'), 'http://127.0.0.1:8899');
+  assert.throws(() => normalizeOrigin('http://www.perplexity.ai'), /HTTPS/);
+  assert.throws(() => normalizeOrigin('http://example.com'), /loopback HTTP/);
+  assert.throws(() => normalizeOrigin('https://example.com'), /Perplexity host/);
+  assert.throws(() => normalizeOrigin('https://www.perplexity.ai/v1'), /must not include a path/);
+  assert.throws(() => normalizeOrigin('https://user:pass@www.perplexity.ai'), /without credentials/);
+});
+
+test('catalogue parsing exposes reasoning and non-reasoning slots by tier and mode', () => {
+  assert.deepEqual(
+    parseCatalogue(CONFIG_V2, 'pro').map((model) => model.id),
+    ['pplx_pro', 'gpt_non_reasoning', 'gpt_reasoning', 'free_model', 'reasoning_only'],
+  );
+  assert.deepEqual(
+    parseCatalogue(CONFIG_V2, 'max').map((model) => model.id),
+    ['pplx_pro', 'gpt_non_reasoning', 'gpt_reasoning', 'max_only', 'free_model', 'reasoning_only', 'max_reasoning_only'],
+  );
+  assert.equal(parseCatalogue(CONFIG_V2, 'pro').find((model) => model.id === 'gpt_reasoning').reasoningModel, true);
+  assert.equal(mapCatalogue(CONFIG_V2, 'pro').find((model) => model.id === 'gpt_reasoning').reasoning, false);
+  assert.equal(parseCatalogue(CONFIG_V2, 'pro').find((model) => model.id === 'reasoning_only').reasoningModel, true);
+  assert.equal(parseCatalogue(CONFIG_V2, 'pro').find((model) => model.id === 'gpt_non_reasoning').reasoningModel, false);
+  assert.equal(mapCatalogue(CONFIG_V2, 'pro')[0].id, 'auto');
+  assert.equal(mapCatalogue(CONFIG_V2, 'pro')[0].upstreamId, 'pplx_pro');
+  assert.throws(() => parseCatalogue(CONFIG_V2, 'free'), /Pro or Max/);
+  assert.throws(() => parseCatalogue(CONFIG_V2_MISSING_MODEL, 'pro'), /missing model metadata/);
+  assert.throws(() => parseCatalogue(CONFIG_V1, 'pro'), /unsupported schema/);
+  assert.equal(accountTierFromSession(SESSION_MAX), 'max');
+  assert.equal(accountTierFromSession(SESSION_PRO), 'pro');
+  assert.equal(accountTierFromSession(SESSION_FREE), 'free');
+  assert.equal(accountTierFromSession(SESSION_UNAUTHENTICATED), 'free');
+});
+
+test('fetchDirectCatalogue sends cookie headers and returns discovered models', async () => {
+  const requests = [];
+  const result = await fetchDirectCatalogue({
+    cookie: 'fixture-token',
+    fetch: fakeCatalogueFetch(requests),
+    env: {},
+  });
+  assert.equal(result.accountTier, 'pro');
+  assert.equal(result.models[0].id, 'auto');
+  assert.equal(requests[0].url, 'https://www.perplexity.ai/api/auth/session');
+  assert.equal(requests[0].init.headers.cookie, '__Secure-next-auth.session-token=fixture-token');
+  assert.equal(requests[0].init.redirect, 'manual');
+  assert.equal(
+    requests[1].url,
+    'https://www.perplexity.ai/rest/models/config/v2?version=2.18&source=default',
+  );
+});
+
+test('fetchDirectCatalogue rejects free sessions, HTTP errors, and non-JSON bodies safely', async () => {
+  await assert.rejects(
+    fetchDirectCatalogue({
+      cookie: COOKIE,
+      fetch: async (url) => url.endsWith('/api/auth/session') ? jsonResponse(SESSION_FREE) : jsonResponse(CONFIG_V2),
+      env: {},
+    }),
+    /Pro or Max/,
+  );
+  await assert.rejects(
+    fetchDirectCatalogue({
+      cookie: COOKIE,
+      fetch: async () => new Response('secret upstream body', { status: 403 }),
+      env: {},
+    }),
+    (error) => {
+      assert.equal(error.code, 'AUTH_EXPIRED');
+      assert.doesNotMatch(error.message, /secret upstream body/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    fetchDirectCatalogue({
+      cookie: COOKIE,
+      fetch: async (url) => url.endsWith('/api/auth/session')
+        ? jsonResponse(SESSION_PRO)
+        : new Response('secret html', { status: 200, headers: { 'content-type': 'text/html' } }),
+      env: {},
+    }),
+    (error) => {
+      assert.match(error.message, /non-JSON/);
+      assert.doesNotMatch(error.message, /secret html/);
+      return true;
+    },
+  );
+});
+
+test('serializeTranscript folds system prompts, preserves history, and rejects non-text content', () => {
+  const context = {
+    messages: [
+      { role: 'system', content: 'system prompt' },
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+      { role: 'user', content: [{ type: 'text', text: 'second' }] },
+    ],
+  };
+  const parsed = JSON.parse(serializeTranscript(context, {
+    getCurrentSystemPrompt: () => 'folded prompt',
+  }));
+  assert.equal(parsed.query, 'second');
+  assert.deepEqual(parsed.instructions, ['folded prompt']);
+  assert.deepEqual(parsed.history, [
+    { role: 'user', content: 'first' },
+    { role: 'assistant', content: 'answer' },
+  ]);
+
+  assert.throws(
+    () => serializeTranscript({
+      messages: [{ role: 'user', content: [{ type: 'toolCall', id: '1', name: 'read', arguments: {} }] }],
+    }),
+    /tool calls/,
+  );
+  assert.throws(
+    () => serializeTranscript({
+      messages: [{ role: 'user', content: [{ type: 'image', data: 'x' }] }],
+    }),
+    /image/,
+  );
+  assert.throws(
+    () => serializeTranscript({ messages: [{ role: 'assistant', content: 'only assistant' }] }),
+    /final user/,
+  );
+});
+
+test('serializeTranscript uses a plain string for single-turn requests without instructions or history', () => {
+  assert.equal(
+    serializeTranscript({ messages: [{ role: 'user', content: 'just a question' }] }, { getCurrentSystemPrompt: () => '' }),
+    'just a question',
+  );
+  const withPrompt = JSON.parse(serializeTranscript(
+    { messages: [{ role: 'user', content: 'just a question' }] },
+    { getCurrentSystemPrompt: () => 'folded prompt' },
+  ));
+  assert.equal(withPrompt.query, 'just a question');
+  assert.deepEqual(withPrompt.instructions, ['folded prompt']);
+  assert.equal('history' in withPrompt, false);
+});
+
+test('buildAskPayload uses the native stateless envelope and mode mapping', () => {
+  const autoPayload = buildAskPayload({ id: 'auto' }, '{"query":"hi"}', { env: {}, uuid: () => 'uuid' });
+  assert.equal(autoPayload.query_str, '{"query":"hi"}');
+  assert.equal(autoPayload.params.mode, 'concise');
+  assert.equal(autoPayload.params.model_preference, 'pplx_pro');
+  assert.equal(autoPayload.params.last_backend_uuid, null);
+  assert.deepEqual(autoPayload.params.attachments, []);
+
+  const otherPayload = buildAskPayload({ id: 'gpt_non_reasoning' }, '{"query":"hi"}', { env: {}, uuid: () => 'uuid' });
+  assert.equal(otherPayload.params.mode, 'copilot');
+  assert.equal(otherPayload.params.model_preference, 'gpt_non_reasoning');
+});
+
+test('askHeaders cannot be overridden for authentication or endpoint fields', () => {
+  const headers = askHeaders(COOKIE, {
+    env: {},
+    headers: {
+      cookie: 'attacker=x',
+      origin: 'https://example.com',
+      'x-perplexity-request-endpoint': 'https://example.com',
+      'x-custom': 'ok',
+    },
+  });
+  assert.equal(headers.cookie, COOKIE);
+  assert.equal(headers.origin, 'https://www.perplexity.ai');
+  assert.equal(headers['x-perplexity-request-endpoint'], 'https://www.perplexity.ai/rest/sse/perplexity_ask');
+  assert.equal(headers['x-custom'], 'ok');
+});
+
+async function openAndConsume(body) {
+  const request = await openAskStream({
+    model: { id: 'auto' },
+    context: { messages: [{ role: 'user', content: 'hi' }] },
+    cookie: COOKIE,
+    fetch: async () => sseResponse(body),
+    env: {},
+  });
+  return consumeAskStream({ request });
+}
+
+test('transport consumes native SSE text and rejects invalid streams safely', async () => {
+  assert.equal((await openAndConsume(SSE_TEXT_STREAM)).answer, 'Hello world');
+  await assert.rejects(() => openAndConsume(SSE_ERROR_STREAM), /stream error/);
+  await assert.rejects(() => openAndConsume(SSE_MALFORMED_STREAM), /malformed SSE JSON/);
+  await assert.rejects(() => openAndConsume(SSE_INCOMPLETE_STREAM), /before end_of_stream/);
+  await assert.rejects(() => openAndConsume(SSE_REWRITTEN_DONE_STREAM), /rewrote text/);
+  await assert.rejects(() => openAndConsume(SSE_EMPTY_STREAM), /empty answer/);
+  await assert.rejects(
+    () => openAskStream({
+      model: { id: 'auto' },
+      context: { messages: [{ role: 'user', content: 'hi' }] },
+      cookie: COOKIE,
+      fetch: async () => new Response('secret html', { status: 200, headers: { 'content-type': 'text/html' } }),
+      env: {},
+    }),
+    (error) => {
+      assert.equal(error.code, 'UPSTREAM_CONTENT_TYPE');
+      assert.doesNotMatch(error.message, /secret html/);
+      return true;
+    },
+  );
+});
+
+test('stream adapter emits balanced text events and terminates exactly once', async () => {
+  const handler = createPerplexityStreamHandler({
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    fetch: async () => sseResponse(SSE_TEXT_STREAM),
+    env: {},
+  });
+  const stream = handler.stream(
+    { id: 'auto', api: 'perplexity-native', provider: 'perplexity', baseUrl: 'https://www.perplexity.ai' },
+    { messages: [{ role: 'user', content: 'hi' }] },
+    { apiKey: COOKIE },
+  );
+  const terminal = await waitForTerminal(stream);
+  assert.equal(terminal.type, 'done');
+  assert.deepEqual(
+    stream.events.map((event) => event.type),
+    ['start', 'text_start', 'text_delta', 'text_delta', 'text_end', 'done'],
+  );
+  assert.equal(terminal.message.content[0].text, 'Hello world');
+  assert.equal(terminal.message.stopReason, 'stop');
+});
+
+test('stream adapter rejects unsupported options before opening a request', async () => {
+  const handler = createPerplexityStreamHandler({
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    fetch: async () => { throw new Error('fetch must not be called'); },
+    env: {},
+  });
+  const stream = handler.stream(
+    { id: 'auto', api: 'perplexity-native', provider: 'perplexity' },
+    { messages: [{ role: 'user', content: 'hi' }] },
+    { apiKey: COOKIE, tools: [{ name: 'read' }] },
+  );
+  const terminal = await waitForTerminal(stream);
+  assert.equal(terminal.type, 'error');
+  assert.equal(terminal.error.stopReason, 'error');
+  assert.match(terminal.error.errorMessage, /tool declarations/);
+});
+
+test('provider registers auto initially and fetches the native catalogue', async () => {
+  const provider = createPerplexityProvider({
+    createProvider: (definition) => definition,
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    env: { PPLX_COOKIE: 'fixture-token' },
+    fetch: fakeCatalogueFetch(),
+  });
+  assert.equal(provider.id, 'perplexity');
+  assert.equal(provider.models[0].id, 'auto');
+  const models = await provider.fetchModels({});
+  assert.deepEqual(models.map((model) => model.id), ['auto', 'pplx_pro', 'gpt_non_reasoning', 'gpt_reasoning', 'free_model', 'reasoning_only']);
+  await assert.rejects(
+    createPerplexityProvider({
+      createProvider: (definition) => definition,
+      createAssistantMessageEventStream: () => new FakeStream(),
+      getCurrentSystemPrompt: () => '',
+      env: {},
+      fetch: fakeCatalogueFetch(),
+    }).fetchModels({}),
+    /session cookie is configured/,
+  );
+});
+
+test('stored credential file resolves through credential env without shell PPLX_COOKIE_FILE', async () => {
+  const resolved = await resolveCookieCredential({
+    credential: { type: 'api_key', env: { PPLX_COOKIE_FILE: '/fixture/.pplx-cookie' } },
+    env: {},
+    readFile: async (path) => {
+      assert.equal(path, '/fixture/.pplx-cookie');
+      return 'fixture-token';
+    },
+  });
+  assert.deepEqual(resolved, {
+    cookie: '__Secure-next-auth.session-token=fixture-token',
+    source: 'stored credential file',
+  });
+});
+
+function makeAuthDeps(files, env = {}) {
+  const writes = [];
+  return {
+    env,
+    homedir: () => '/fixture/home',
+    readFile: async (path) => {
+      if (!files.has(path)) { const error = new Error('missing'); error.code = 'ENOENT'; throw error; }
+      return files.get(path);
+    },
+    mkdir: async () => {},
+    writeFile: async (path, contents, options) => {
+      writes.push({ path, contents, options });
+      files.set(path, contents);
+    },
+    rename: async (from, to) => {
+      if (!files.has(from)) { const error = new Error('missing'); error.code = 'ENOENT'; throw error; }
+      files.set(to, files.get(from));
+      files.delete(from);
+    },
+    unlink: async (path) => { files.delete(path); },
+    writes,
+  };
+}
+
+test('perplexity commands store credentials without exposing cookie values', async () => {
+  const files = new Map();
+  const deps = makeAuthDeps(files);
+  const stored = await setStoredCookie({ value: 'fixture-token', ...deps });
+  assert.equal(stored.path, '/fixture/home/.pi/agent/auth.json');
+  const parsed = JSON.parse(files.get(stored.path));
+  assert.equal(parsed.perplexity.type, 'api_key');
+  assert.equal(parsed.perplexity.key, '__Secure-next-auth.session-token=fixture-token');
+  assert.deepEqual(await describeConfigStatus(deps), {
+    authPath: stored.path,
+    hasStoredCredential: true,
+    storedCookie: true,
+    storedCookieValid: true,
+    storedEnvCookie: false,
+    storedEnvCookieValid: false,
+    storedCookieFile: false,
+    storedCookieFileValid: false,
+    envCookie: false,
+    envCookieValid: false,
+    envCookieFile: false,
+    envCookieFileValid: false,
+    activeSource: 'stored-inline',
+    activeConfigured: true,
+    activeValid: true,
+    shadowedEnv: false,
+  });
+  // Atomic write: temp file with 0o600, then rename onto auth.json.
+  assert.equal(deps.writes[0].path.includes('.tmp-'), true);
+  assert.equal(deps.writes[0].options.mode, 0o600);
+  assert.equal([...files.keys()].some((key) => key.includes('.tmp-')), false);
+
+  await setStoredCookieFile({ path: '/fixture/.pplx-cookie', ...deps });
+  files.set('/fixture/.pplx-cookie', 'fixture-token');
+  const fileParsed = JSON.parse(files.get(stored.path));
+  assert.equal(fileParsed.perplexity.key, undefined);
+  assert.equal(fileParsed.perplexity.env.PPLX_COOKIE_FILE, '/fixture/.pplx-cookie');
+  assert.equal((await describeConfigStatus(deps)).storedCookieFileValid, true);
+  assert.equal((await clearStoredCredential(deps)).cleared, true);
+  assert.equal('perplexity' in JSON.parse(files.get(stored.path)), false);
+});
+
+test('formatConfigStatus leads with the effective source and hides unset validity', () => {
+  assert.equal(formatConfigStatus({
+    hasStoredCredential: true,
+    storedCookieValid: false,
+    storedCookieFileValid: true,
+    activeSource: 'stored-file',
+    activeConfigured: true,
+    activeValid: true,
+  }), 'Status: Ready — using stored cookie file (local check only)\n\nSaved credential: cookie file (readable, valid format)\nEnv overrides: ignored while a saved credential exists');
+  assert.equal(formatConfigStatus({
+    hasStoredCredential: false,
+    activeSource: null,
+    activeConfigured: false,
+    activeValid: false,
+  }), 'Status: Not configured\n\nSaved credential: none\nEnv overrides: none (PPLX_COOKIE, PPLX_COOKIE_FILE unset)');
+});
+
+test('perplexity commands register login and config handlers', () => {
+  const registered = [];
+  assert.equal(registerPerplexityCommands({ registerCommand: (name, definition) => registered.push({ name, ...definition }) }), true);
+  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config']);
+  assert.match(registered[0].description, /session cookie/);
+  assert.match(registered[1].description, /configuration/);
+});
+
+test('cookie resolution precedence: stored owns resolution and stored files fail closed', async () => {
+  const env = { PPLX_COOKIE: 'env-token', PPLX_COOKIE_FILE: '/env/cookie' };
+  const readFile = async (path) => {
+    if (path === '/stored/cookie') return 'stored-file-token';
+    throw new Error('unexpected read');
+  };
+  assert.equal((await resolveCookieCredential({
+    credential: { key: 'stored-token' }, env, readFile,
+  })).cookie, '__Secure-next-auth.session-token=stored-token');
+  assert.equal((await resolveCookieCredential({
+    credential: { env: { PPLX_COOKIE: 'stored-env-token' } }, env, readFile,
+  })).cookie, '__Secure-next-auth.session-token=stored-env-token');
+  assert.equal((await resolveCookieCredential({
+    credential: { env: { PPLX_COOKIE_FILE: '/stored/cookie' } }, env, readFile,
+  })).cookie, '__Secure-next-auth.session-token=stored-file-token');
+  // A stored credential with no usable source does not fall back to ambient env.
+  assert.equal(await resolveCookieCredential({ credential: { type: 'api_key' }, env, readFile }), undefined);
+  // Stored cookie files fail closed: missing or blank never falls back to env.
+  await assert.rejects(
+    resolveCookieCredential({
+      credential: { env: { PPLX_COOKIE_FILE: '/missing/cookie' } },
+      env,
+      readFile: async () => { const e = new Error('secret'); e.code = 'ENOENT'; throw e; },
+    }),
+    (error) => error.code === 'COOKIE_FILE_READ' && !/secret/.test(error.message),
+  );
+  await assert.rejects(
+    resolveCookieCredential({
+      credential: { env: { PPLX_COOKIE_FILE: '/blank/cookie' } },
+      env,
+      readFile: async () => '  ',
+    }),
+    /required/,
+  );
+});
+
+test('auth.json writes preserve other providers and fail closed on malformed JSON', async () => {
+  const files = new Map([
+    ['/fixture/home/.pi/agent/auth.json', JSON.stringify({ other: { type: 'api_key', key: 'other' } })],
+  ]);
+  const deps = makeAuthDeps(files);
+  await setStoredCookie({ value: 'fixture-token', ...deps });
+  const parsed = JSON.parse(files.get('/fixture/home/.pi/agent/auth.json'));
+  assert.equal(parsed.other.key, 'other');
+  assert.equal(parsed.perplexity.key, '__Secure-next-auth.session-token=fixture-token');
+
+  const badFiles = new Map([['/fixture/home/.pi/agent/auth.json', '{not json']]);
+  const badDeps = makeAuthDeps(badFiles);
+  await assert.rejects(
+    setStoredCookie({ value: 'fixture-token', ...badDeps }),
+    (error) => error.code === 'AUTH_STORAGE_INVALID',
+  );
+  assert.equal(badFiles.get('/fixture/home/.pi/agent/auth.json'), '{not json');
+  assert.equal(badDeps.writes.length, 0);
+});
+
+test('auth.json rename failure cleans up the temp file and fails safely', async () => {
+  const files = new Map();
+  const deps = makeAuthDeps(files);
+  deps.rename = async () => { throw new Error('secret rename failure'); };
+  await assert.rejects(
+    setStoredCookie({ value: 'fixture-token', ...deps }),
+    (error) => error.code === 'AUTH_STORAGE_WRITE' && !/secret rename failure/.test(error.message),
+  );
+  assert.equal([...files.keys()].some((key) => key.includes('.tmp-')), false);
+  assert.equal(files.has('/fixture/home/.pi/agent/auth.json'), false);
+});
+
+test('formatConfigStatus warns when ambient env vars are shadowed by a saved credential', () => {
+  assert.match(formatConfigStatus({
+    hasStoredCredential: true,
+    storedCookieValid: true,
+    activeSource: 'stored-inline',
+    activeConfigured: true,
+    activeValid: true,
+    shadowedEnv: true,
+  }), /shadowed by the saved credential/);
+});
+
+test('command handlers tolerate missing ctx.ui and cancelled prompts', async () => {
+  const files = new Map();
+  const deps = makeAuthDeps(files);
+  const registered = [];
+  registerPerplexityCommands(
+    { registerCommand: (name, definition) => registered.push({ name, ...definition }) },
+    deps,
+  );
+  const login = registered.find((c) => c.name === 'perplexity-login');
+  const config = registered.find((c) => c.name === 'perplexity-config');
+  await login.handler({}, {});
+  await login.handler({}, { ui: {} });
+  await config.handler({}, {});
+  await config.handler({}, { ui: {} });
+  const notifications = [];
+  const ctx = {
+    ui: {
+      input: async () => '',
+      select: async () => undefined,
+      notify: (message, severity) => notifications.push({ message, severity }),
+    },
+  };
+  await login.handler({}, ctx);
+  await config.handler({}, ctx);
+  assert.deepEqual(notifications, [{ message: 'Perplexity login cancelled', severity: 'warning' }]);
+  assert.equal(files.size, 0);
+});
+
+test('stream adapter gives actionable guidance for reasoning controls', async () => {
+  const handler = createPerplexityStreamHandler({
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    fetch: async () => { throw new Error('fetch must not be called'); },
+    env: {},
+  });
+  const stream = handler.stream(
+    { id: 'auto', api: 'perplexity-native', provider: 'perplexity' },
+    { messages: [{ role: 'user', content: 'hi' }] },
+    { apiKey: COOKIE, reasoning: 'xhigh' },
+  );
+  const terminal = await waitForTerminal(stream);
+  assert.equal(terminal.type, 'error');
+  assert.match(terminal.error.errorMessage, /default\/off/);
+  assert.match(terminal.error.errorMessage, /\*thinking model ID/);
+});
+
+test('catalogue fetch rejects redirects and aborts without leaking bodies', async () => {
+  await assert.rejects(
+    fetchDirectCatalogue({
+      cookie: COOKIE,
+      fetch: async (url, init) => {
+        assert.equal(init.redirect, 'manual');
+        return new Response('secret redirect body', { status: 302, headers: { location: 'https://example.com' } });
+      },
+      env: {},
+    }),
+    (error) => error.code === 'UPSTREAM_HTTP' && !/secret redirect body/.test(error.message),
+  );
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    fetchDirectCatalogue({
+      cookie: COOKIE,
+      fetch: async () => { throw new Error('secret abort detail'); },
+      env: {},
+      signal: controller.signal,
+    }),
+    (error) => error.code === 'ABORTED' && !/secret abort detail/.test(error.message),
+  );
+  await assert.rejects(
+    openAskStream({
+      model: { id: 'auto' },
+      context: { messages: [{ role: 'user', content: 'hi' }] },
+      cookie: COOKIE,
+      fetch: async () => new Response('secret', { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' } }),
+      env: {},
+      signal: controller.signal,
+    }),
+    (error) => error.code === 'ABORTED',
+  );
+});
+
+test('catalogue parsing deduplicates repeated picker entries', () => {
+  const duplicate = {
+    ...CONFIG_V2,
+    search_config: [
+      CONFIG_V2.search_config[1],
+      CONFIG_V2.search_config[1],
+      CONFIG_V2.search_config[5],
+    ],
+  };
+  assert.deepEqual(parseCatalogue(duplicate, 'pro').map((m) => m.id), ['gpt_non_reasoning', 'gpt_reasoning', 'reasoning_only']);
+});
+
+test('registerPerplexityExtension registers the provider with Pi', () => {
+  const registered = [];
+  const provider = registerPerplexityExtension({
+    registerProvider: (value) => registered.push(value),
+  }, {
+    createProvider: (definition) => definition,
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    env: { PPLX_COOKIE: 'fixture-token' },
+    fetch: fakeCatalogueFetch(),
+  });
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0], provider);
+  assert.equal(provider.id, 'perplexity');
+});

@@ -2,7 +2,7 @@
   "name": "perplexity-app2api",
   "version": "0.1.0",
   "private": true,
-  "description": "Native Pi provider extension for a separately running pplx-proxy service.",
+  "description": "Direct native Pi provider extension for Perplexity.",
   "type": "commonjs",
   "pi": {
     "extensions": [
@@ -13,12 +13,8 @@
     "extensions/pi/"
   ],
   "scripts": {
-    "test": "node --test test/pi_provider.test.js",
-    "test:pi": "node --test test/pi_provider.test.js"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*"
+    "test": "node --test test/perplexity_provider.test.js",
+    "test:pi": "node --test test/perplexity_provider.test.js"
   },
   "engines": {
     "node": ">=22.19.0"

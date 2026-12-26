@@ -1,0 +1,15 @@
+# Perplexity session credentials must never be tracked.
+.pplx-cookie
+*.cookie
+*cookie*.json
+
+# Runtime and local scratch files.
+node_modules/
+.DS_Store
+*.log
+
+# Internal agent checkpoint notes: private, never publish.
+AGENTS.md
+HANDOFF.md
+PROGRESS.md
+ARCHITECTURE.md

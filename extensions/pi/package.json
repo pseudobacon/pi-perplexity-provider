@@ -1,7 +1,7 @@
 {
-  "name": "pi-pplx-proxy",
+  "name": "perplexity-app2api",
   "version": "0.1.0",
-  "description": "Pi provider extension for a self-hosted pplx-proxy FastAPI service.",
+  "description": "Direct native Pi provider extension for Perplexity.",
   "type": "module",
   "pi": {
     "extensions": [
@@ -10,20 +10,22 @@
   },
   "files": [
     "index.js",
+    "commands.js",
     "provider.js",
+    "auth.js",
+    "catalogue.js",
+    "errors.js",
+    "origin.js",
+    "stream.js",
+    "transport.js",
     "README.md"
   ],
-  "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*"
-  },
   "engines": {
     "node": ">=22.19.0"
   },
   "keywords": [
     "pi-package",
     "pi-extension",
-    "pplx-proxy",
     "perplexity",
     "provider"
   ]

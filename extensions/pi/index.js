@@ -1,22 +1,17 @@
 import {
+  createAssistantMessageEventStream,
   createProvider,
   getCurrentSystemPrompt,
-  getCurrentTools,
-  getDeclaredTools,
-  hasNonAdditiveToolChanges,
-  openAICompletionsApi,
-  openAIResponsesApi,
 } from '@earendil-works/pi-ai/compat';
-import { registerPplxProxyExtension } from './provider.js';
+import { registerPerplexityExtension } from './provider.js';
+import { registerPerplexityCommands } from './commands.js';
 
 export default function (pi) {
-  return registerPplxProxyExtension(pi, {
+  const provider = registerPerplexityExtension(pi, {
+    createAssistantMessageEventStream,
     createProvider,
     getCurrentSystemPrompt,
-    getCurrentTools,
-    getDeclaredTools,
-    hasNonAdditiveToolChanges,
-    openAICompletionsApi,
-    openAIResponsesApi,
   });
+  registerPerplexityCommands(pi);
+  return provider;
 }
