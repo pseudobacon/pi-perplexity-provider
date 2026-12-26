@@ -7,6 +7,7 @@ import { providerError } from './errors.js';
 import { fetchAccountTier, fetchRateLimit, formatQuotaDisplay } from './quota.js';
 import { normalizeOrigin } from './origin.js';
 import { PERPLEXITY_ORIGIN } from './catalogue.js';
+import { createThreadStore } from './threads.js';
 
 export const PROVIDER_ID = 'perplexity';
 
@@ -381,6 +382,25 @@ export function registerPerplexityCommands(pi, dependencies = {}) {
         ctx.ui.notify(formatQuotaDisplay({ remaining, accountTier }), remaining === 0 ? 'warning' : 'info');
       } catch {
         ctx.ui.notify('Unable to fetch Perplexity quota', 'error');
+      }
+    },
+  });
+
+  pi.registerCommand('perplexity-clear', {
+    description: 'Forget the Perplexity thread for this Pi session (next prompt starts a new thread)',
+    handler: async (_args, ctx) => {
+      if (!ctx?.ui || typeof ctx.ui.notify !== 'function') return;
+      const sessionId = ctx.sessionManager?.getSessionId?.();
+      if (typeof sessionId !== 'string' || !sessionId) {
+        ctx.ui.notify('No Pi session id available to clear', 'warning');
+        return;
+      }
+      try {
+        const store = dependencies.threadStore ?? createThreadStore({ env: deps.env, homedir: deps.homedir, readFile: deps.readFile, mkdir: deps.mkdir, writeFile: deps.writeFile, rename: deps.rename, unlink: deps.unlink });
+        const removed = await store.clear({ sessionId });
+        ctx.ui.notify(removed ? 'Perplexity thread for this session cleared' : 'No Perplexity thread stored for this session', 'info');
+      } catch {
+        ctx.ui.notify('Unable to clear Perplexity thread mapping', 'error');
       }
     },
   });

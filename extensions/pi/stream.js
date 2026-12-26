@@ -5,6 +5,9 @@ import {
   transportError,
 } from './transport.js';
 import { normalizeOrigin } from './origin.js';
+import { createThreadStore } from './threads.js';
+
+const STALE_THREAD_STATUSES = new Set([400, 404, 410, 422]);
 
 function zeroUsage() {
   return {
@@ -75,7 +78,9 @@ export function createPerplexityStreamHandler({
   openStream = openAskStream,
   consumeStream = consumeAskStream,
   parserFactory = createNativeStreamParser,
+  threadStore: injectedThreadStore,
 } = {}) {
+  const threadStore = injectedThreadStore ?? createThreadStore({ env: defaultEnv });
   if (typeof createAssistantMessageEventStream !== 'function') {
     throw new TypeError('createAssistantMessageEventStream factory is required');
   }
@@ -105,7 +110,23 @@ export function createPerplexityStreamHandler({
         if (!options?.apiKey) {
           throw transportError('No Perplexity session cookie is configured. Run /login perplexity or set PPLX_COOKIE.', 'COOKIE_REQUIRED');
         }
-        const request = await openStream({
+        // v3 thread reuse: one Perplexity thread per Pi session. No sessionId
+        // means stateless behavior, exactly as v1.
+        let lastBackendUuid;
+        let continuation = false;
+        let rootBackendUuid;
+        if (typeof options?.sessionId === 'string' && options.sessionId && threadStore) {
+          try {
+            const entry = await threadStore.get({ sessionId: options.sessionId, cookie: options.apiKey });
+            if (entry?.backendUuid && Array.isArray(context?.messages)
+              && context.messages.length > entry.messageCount) {
+              lastBackendUuid = entry.backendUuid;
+              rootBackendUuid = entry.backendUuid;
+              continuation = true;
+            }
+          } catch { /* thread store is best-effort; fall through to a fresh thread */ }
+        }
+        const openRequest = (uuid, cont) => openStream({
           model,
           context,
           cookie: options.apiKey,
@@ -120,10 +141,25 @@ export function createPerplexityStreamHandler({
           onPayload: options.onPayload,
           onResponse: options.onResponse,
           headers: options.headers,
+          lastBackendUuid: uuid,
+          continuation: cont,
         });
+        let request;
+        try {
+          request = await openRequest(lastBackendUuid, continuation);
+        } catch (error) {
+          // A stale thread id is only retryable before any SSE bytes reach Pi,
+          // and only for statuses that indicate the thread is gone.
+          if (!continuation || !STALE_THREAD_STATUSES.has(error?.status)) throw error;
+          lastBackendUuid = undefined;
+          continuation = false;
+          rootBackendUuid = undefined;
+          request = await openRequest(undefined, false);
+        }
         started = true;
         stream.push({ type: 'start', partial: output });
 
+        let firstBackendUuid;
         const parser = parserFactory({
           onDelta: (delta) => {
             if (!textBlock) {
@@ -135,11 +171,25 @@ export function createPerplexityStreamHandler({
             stream.push({ type: 'text_delta', contentIndex: 0, delta, partial: output });
           },
           onMetadata: ({ backendUuid, displayModel }) => {
+            if (backendUuid && !firstBackendUuid) firstBackendUuid = backendUuid;
             if (backendUuid) output.responseId = backendUuid;
             if (displayModel && displayModel !== model.id) output.responseModel = displayModel;
           },
         });
         await consumeStream({ request, parser, onEvent: options.onProviderStreamEvent });
+        if (typeof options?.sessionId === 'string' && options.sessionId && threadStore) {
+          const persistUuid = rootBackendUuid ?? firstBackendUuid;
+          if (persistUuid) {
+            try {
+              await threadStore.set({
+                sessionId: options.sessionId,
+                cookie: options.apiKey,
+                backendUuid: persistUuid,
+                messageCount: Array.isArray(context?.messages) ? context.messages.length : 0,
+              });
+            } catch { /* best-effort; a failed persist only loses thread reuse */ }
+          }
+        }
         if (output.stopReason === 'pending') output.stopReason = 'stop';
         if (textBlock) {
           stream.push({

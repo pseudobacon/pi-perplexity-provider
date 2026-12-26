@@ -24,6 +24,7 @@ import {
   registerPerplexityExtension,
 } from '../extensions/pi/provider.js';
 import { createPerplexityStreamHandler } from '../extensions/pi/stream.js';
+import { accountKeyFor, createThreadStore } from '../extensions/pi/threads.js';
 import {
   askHeaders,
   buildAskPayload,
@@ -504,7 +505,7 @@ test('formatConfigStatus leads with the effective source and hides unset validit
 test('perplexity commands register login and config handlers', () => {
   const registered = [];
   assert.equal(registerPerplexityCommands({ registerCommand: (name, definition) => registered.push({ name, ...definition }) }), true);
-  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota']);
+  assert.deepEqual(registered.map((command) => command.name), ['perplexity-login', 'perplexity-config', 'perplexity-quota', 'perplexity-clear']);
   assert.match(registered[0].description, /session cookie/);
   assert.match(registered[1].description, /configuration/);
 });
@@ -865,4 +866,129 @@ test('uploadAttachment rejects rate_limited presign responses before storage', a
     (error) => error.code === 'UPLOAD_RATE_LIMITED',
   );
   assert.equal(calls.length, 1);
+});
+
+function memoryThreadStore(initial = {}) {
+  const entries = new Map(Object.entries(initial));
+  const calls = { get: [], set: [] };
+  return {
+    calls,
+    async get({ sessionId }) { calls.get.push(sessionId); return entries.get(sessionId) ?? null; },
+    async set({ sessionId, backendUuid, messageCount }) { calls.set.push({ sessionId, backendUuid, messageCount }); entries.set(sessionId, { backendUuid, messageCount }); },
+    async clear({ sessionId }) { return entries.delete(sessionId); },
+  };
+}
+
+function recordingFetch(payloads, { failFirstStatus } = {}) {
+  let calls = 0;
+  return async (_url, init) => {
+    calls += 1;
+    payloads.push(JSON.parse(init.body));
+    if (failFirstStatus && calls === 1) return new Response('gone', { status: failFirstStatus });
+    return sseResponse(SSE_TEXT_STREAM);
+  };
+}
+
+const MODEL = { id: 'auto', api: 'perplexity-native', provider: 'perplexity', baseUrl: 'https://www.perplexity.ai' };
+
+test('v3 first turn starts a new thread and persists the root backend uuid', async () => {
+  const store = memoryThreadStore();
+  const payloads = [];
+  const handler = createPerplexityStreamHandler({
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    fetch: recordingFetch(payloads),
+    env: {},
+    threadStore: store,
+  });
+  const stream = handler.stream(MODEL, { messages: [{ role: 'user', content: 'hi' }] }, { apiKey: COOKIE, sessionId: 'sess-1' });
+  assert.equal((await waitForTerminal(stream)).type, 'done');
+  assert.equal(payloads[0].params.last_backend_uuid, null);
+  assert.deepEqual(store.calls.set, [{ sessionId: 'sess-1', backendUuid: 'backend-1', messageCount: 1 }]);
+});
+
+test('v3 follow-up reuses the stored thread root without replaying history', async () => {
+  const store = memoryThreadStore({ 'sess-1': { backendUuid: 'backend-1', messageCount: 1 } });
+  const payloads = [];
+  const handler = createPerplexityStreamHandler({
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    fetch: recordingFetch(payloads),
+    env: {},
+    threadStore: store,
+  });
+  const stream = handler.stream(MODEL, {
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'Hello world' },
+      { role: 'user', content: 'again' },
+    ],
+  }, { apiKey: COOKIE, sessionId: 'sess-1' });
+  assert.equal((await waitForTerminal(stream)).type, 'done');
+  assert.equal(payloads[0].params.last_backend_uuid, 'backend-1');
+  assert.equal(payloads[0].query_str, 'again');
+  assert.deepEqual(store.calls.set, [{ sessionId: 'sess-1', backendUuid: 'backend-1', messageCount: 3 }]);
+});
+
+test('v3 stale thread (404) retries once with a fresh thread', async () => {
+  const store = memoryThreadStore({ 'sess-1': { backendUuid: 'backend-1', messageCount: 1 } });
+  const payloads = [];
+  const handler = createPerplexityStreamHandler({
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    fetch: recordingFetch(payloads, { failFirstStatus: 404 }),
+    env: {},
+    threadStore: store,
+  });
+  const stream = handler.stream(MODEL, {
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'Hello world' },
+      { role: 'user', content: 'again' },
+    ],
+  }, { apiKey: COOKIE, sessionId: 'sess-1' });
+  assert.equal((await waitForTerminal(stream)).type, 'done');
+  assert.equal(payloads.length, 2);
+  assert.equal(payloads[0].params.last_backend_uuid, 'backend-1');
+  assert.equal(payloads[1].params.last_backend_uuid, null);
+  assert.equal(JSON.parse(payloads[1].query_str).history.length, 2);
+});
+
+test('v3 without sessionId stays stateless', async () => {
+  const store = memoryThreadStore();
+  const payloads = [];
+  const handler = createPerplexityStreamHandler({
+    createAssistantMessageEventStream: () => new FakeStream(),
+    getCurrentSystemPrompt: () => '',
+    fetch: recordingFetch(payloads),
+    env: {},
+    threadStore: store,
+  });
+  const stream = handler.stream(MODEL, { messages: [{ role: 'user', content: 'hi' }] }, { apiKey: COOKIE });
+  assert.equal((await waitForTerminal(stream)).type, 'done');
+  assert.equal(payloads[0].params.last_backend_uuid, null);
+  assert.equal(store.calls.get.length, 0);
+  assert.equal(store.calls.set.length, 0);
+});
+
+test('thread store namespaces by account hash and recovers from corrupt JSON', async () => {
+  const files = new Map();
+  const store = createThreadStore({
+    env: { PI_CODING_AGENT_DIR: '/agent' },
+    homedir: () => '/home/test',
+    readFile: async (path) => { if (!files.has(path)) { const e = new Error('no'); e.code = 'ENOENT'; throw e; } return files.get(path); },
+    mkdir: async () => {},
+    writeFile: async (path, data) => { files.set(path, data); },
+    rename: async (from, to) => { files.set(to, files.get(from)); files.delete(from); },
+    unlink: async (path) => { files.delete(path); },
+  });
+  await store.set({ sessionId: 's1', cookie: 'cookie-a', backendUuid: 'root-a', messageCount: 1 });
+  assert.equal((await store.get({ sessionId: 's1', cookie: 'cookie-a' })).backendUuid, 'root-a');
+  assert.equal(await store.get({ sessionId: 's1', cookie: 'cookie-b' }), null);
+  assert.notEqual(accountKeyFor('cookie-a'), accountKeyFor('cookie-b'));
+  files.set(store.path, '{corrupt');
+  assert.equal(await store.get({ sessionId: 's1', cookie: 'cookie-a' }), null);
+  await store.set({ sessionId: 's1', cookie: 'cookie-a', backendUuid: 'root-a2', messageCount: 2 });
+  assert.equal(await store.clear({ sessionId: 's1' }), true);
+  assert.equal(await store.get({ sessionId: 's1', cookie: 'cookie-a' }), null);
 });

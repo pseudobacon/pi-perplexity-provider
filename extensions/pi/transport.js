@@ -150,7 +150,7 @@ function parseFinalTurn(message) {
   return { text: parts.join('\n'), attachments };
 }
 
-function normalizeTranscript(context, getCurrentSystemPrompt) {
+function normalizeTranscript(context, getCurrentSystemPrompt, { continuation = false } = {}) {
   if (!context || !Array.isArray(context.messages)) {
     unsupported('TRANSCRIPT_INVALID', 'Perplexity requires a normalized Pi transcript');
   }
@@ -200,7 +200,7 @@ function normalizeTranscript(context, getCurrentSystemPrompt) {
   if (query.length > MAX_QUERY_CHARACTERS) {
     unsupported('CONTEXT_LENGTH_EXCEEDED', `Perplexity conversation exceeds ${MAX_QUERY_CHARACTERS} characters`);
   }
-  const history = turns.slice(0, -1).filter((turn) => turn.content);
+  const history = continuation ? [] : turns.slice(0, -1).filter((turn) => turn.content);
   if (!systemPrompt && history.length === 0) {
     return { query, attachments };
   }
@@ -220,8 +220,8 @@ export function serializeTranscript(context, { getCurrentSystemPrompt } = {}) {
 }
 
 /** Like serializeTranscript, but also returns latest-turn image attachments. */
-export function serializeTranscriptWithAttachments(context, { getCurrentSystemPrompt } = {}) {
-  return normalizeTranscript(context, getCurrentSystemPrompt);
+export function serializeTranscriptWithAttachments(context, { getCurrentSystemPrompt, continuation = false } = {}) {
+  return normalizeTranscript(context, getCurrentSystemPrompt, { continuation });
 }
 
 function positiveInteger(value, fallback) {
@@ -264,6 +264,7 @@ export function buildAskPayload(model, query, {
   env = process.env,
   uuid = randomUUID,
   attachments = [],
+  lastBackendUuid = null,
 } = {}) {
   if (typeof query !== 'string' || (!query && attachments.length === 0)) {
     throw transportError('Perplexity query must be a non-empty string', 'PAYLOAD_INVALID');
@@ -281,8 +282,8 @@ export function buildAskPayload(model, query, {
       frontend_uuid: uuid(),
       is_incognito: false,
       language: language(env),
-      // v1 is stateless: never promise or replay upstream continuation handles.
-      last_backend_uuid: null,
+      // v3: reuse the Perplexity thread root for a matching Pi session, else start a new thread.
+      last_backend_uuid: typeof lastBackendUuid === 'string' && lastBackendUuid ? lastBackendUuid : null,
       mode: modelPreference === 'pplx_pro' ? 'concise' : 'copilot',
       model_preference: modelPreference,
       source: 'default',
@@ -393,10 +394,12 @@ export async function openAskStream({
   onPayload,
   onResponse,
   headers,
+  lastBackendUuid,
+  continuation = false,
 } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('A fetch implementation is required');
   const normalizedOrigin = normalizeOrigin(origin);
-  const { query, attachments } = serializeTranscriptWithAttachments(context, { getCurrentSystemPrompt });
+  const { query, attachments } = serializeTranscriptWithAttachments(context, { getCurrentSystemPrompt, continuation });
   const attachmentUrls = attachments.length > 0
     ? await uploadAttachments(attachments, {
       cookie,
@@ -407,7 +410,7 @@ export async function openAskStream({
       timeoutMs,
     })
     : [];
-  let payload = buildAskPayload(model, query, { env, uuid, attachments: attachmentUrls });
+  let payload = buildAskPayload(model, query, { env, uuid, attachments: attachmentUrls, lastBackendUuid });
   if (typeof onPayload === 'function') {
     const replacement = await onPayload(payload, model);
     if (replacement !== undefined) payload = replacement;

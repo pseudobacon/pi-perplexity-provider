@@ -20,6 +20,7 @@
     "transport.js",
     "uploads.js",
     "quota.js",
+    "threads.js",
     "README.md"
   ],
   "engines": {
