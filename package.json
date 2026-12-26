@@ -1,20 +1,43 @@
 {
   "name": "pi-perplexity-provider",
   "version": "0.1.0",
-  "private": true,
-  "description": "Direct native Pi provider extension for Perplexity.",
+  "description": "Native Pi provider extension for Perplexity: direct authenticated access to www.perplexity.ai, dynamic Pro/Max model discovery, thread reuse, and latest-turn image uploads.",
+  "license": "MIT",
+  "author": "pseudobacon",
+  "homepage": "https://github.com/pseudobacon/pi-perplexity-provider#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pseudobacon/pi-perplexity-provider.git"
+  },
+  "bugs": {
+    "url": "https://github.com/pseudobacon/pi-perplexity-provider/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "perplexity",
+    "provider"
+  ],
   "type": "commonjs",
   "pi": {
     "extensions": [
       "./extensions/pi/index.js"
-    ]
+    ],
+    "changelogPath": "./CHANGELOG.md"
   },
   "files": [
-    "extensions/pi/"
+    "extensions/pi/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "scripts": {
     "test": "node --test test/perplexity_provider.test.js",
-    "test:pi": "node --test test/perplexity_provider.test.js"
+    "test:pi": "node --test test/perplexity_provider.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*"
   },
   "engines": {
     "node": ">=22.19.0"

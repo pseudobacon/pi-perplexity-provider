@@ -2,6 +2,12 @@
   "name": "pi-perplexity-provider",
   "version": "0.1.0",
   "description": "Direct native Pi provider extension for Perplexity.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pseudobacon/pi-perplexity-provider.git",
+    "directory": "extensions/pi"
+  },
   "type": "module",
   "pi": {
     "extensions": [
@@ -20,10 +26,14 @@
     "transport.js",
     "uploads.js",
     "quota.js",
+    "usage.js",
     "threads.js",
     "clearChats.js",
     "README.md"
   ],
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*"
+  },
   "engines": {
     "node": ">=22.19.0"
   },
