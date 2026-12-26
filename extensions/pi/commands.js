@@ -378,9 +378,9 @@ export function registerPerplexityCommands(pi, dependencies = {}) {
       }
       const origin = deps.env.PPLX_ORIGIN ? normalizeOrigin(deps.env.PPLX_ORIGIN) : PERPLEXITY_ORIGIN;
       try {
-        const { remaining } = await fetchRateLimit({ cookie, fetch: fetchImpl, env: deps.env, origin });
+        const { remaining, resetAt } = await fetchRateLimit({ cookie, fetch: fetchImpl, env: deps.env, origin });
         const accountTier = await fetchAccountTier({ cookie, fetch: fetchImpl, env: deps.env, origin });
-        ctx.ui.notify(formatQuotaDisplay({ remaining, accountTier }), remaining === 0 ? 'warning' : 'info');
+        ctx.ui.notify(formatQuotaDisplay({ remaining, accountTier, resetAt }), remaining === 0 ? 'warning' : 'info');
       } catch {
         ctx.ui.notify('Unable to fetch Perplexity quota', 'error');
       }
