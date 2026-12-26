@@ -842,6 +842,9 @@ test('openAskStream uploads latest-turn images before asking and fails without a
 test('fetchRateLimit returns remaining and rejects invalid responses', async () => {
   const { fetchRateLimit, formatQuotaDisplay } = await import('../extensions/pi/quota.js');
   assert.equal((await fetchRateLimit({ cookie: COOKIE, fetch: async () => jsonResponse({ remaining: 42 }), env: {} })).remaining, 42);
+  assert.equal((await fetchRateLimit({ cookie: COOKIE, fetch: async () => jsonResponse({ remaining: 42 }), env: {} })).resetAt, undefined);
+  assert.equal((await fetchRateLimit({ cookie: COOKIE, fetch: async () => jsonResponse({ remaining: 42, reset_at: '2030-01-02T03:04:05Z' }), env: {} })).resetAt, '2030-01-02T03:04:05.000Z');
+  assert.match(formatQuotaDisplay({ remaining: 42, resetAt: '2030-01-02T03:04:05Z' }), /Resets: 2030-01-02T03:04:05\.000Z/);
   assert.match(formatQuotaDisplay({ remaining: 42, accountTier: 'pro' }), /Remaining queries: 42/);
   assert.match(formatQuotaDisplay({ remaining: 42 }), /Reset window is not reported/);
   await assert.rejects(

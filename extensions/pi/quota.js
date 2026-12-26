@@ -5,6 +5,28 @@ import { normalizeOrigin } from './origin.js';
 
 export const RATE_LIMIT_PATH = '/rest/rate-limit';
 
+// Forward-compatible only: the live endpoint currently reports only
+// `remaining`. If a future payload carries a reset time under a known field
+// name, surface it; otherwise report no reset rather than inventing one.
+const RESET_FIELDS = ['reset_at', 'resets_at', 'resetAt', 'next_reset_at', 'window_reset_at', 'reset'];
+
+export function parseResetAt(payload) {
+  if (!payload || typeof payload !== 'object') return undefined;
+  for (const field of RESET_FIELDS) {
+    const value = payload[field];
+    if (typeof value === 'string' && value.trim()) {
+      const date = new Date(value.trim());
+      if (!Number.isNaN(date.getTime())) return date.toISOString();
+    }
+    if (Number.isSafeInteger(value) && value > 0) {
+      // Epoch seconds or milliseconds, whichever is plausible for the era.
+      const date = new Date(value > 1e12 ? value : value * 1000);
+      if (!Number.isNaN(date.getTime())) return date.toISOString();
+    }
+  }
+  return undefined;
+}
+
 function quotaError(message, code, { status, cause } = {}) {
   return providerError(message, code, { status, cause });
 }
@@ -79,7 +101,8 @@ export async function fetchRateLimit({
     || !Number.isSafeInteger(payload.remaining) || payload.remaining < 0) {
     throw quotaError('Perplexity rate limit returned an invalid remaining count', 'QUOTA_INVALID');
   }
-  return { remaining: payload.remaining };
+  const resetAt = parseResetAt(payload);
+  return resetAt ? { remaining: payload.remaining, resetAt } : { remaining: payload.remaining };
 }
 
 /** Best-effort subscription tier from the authenticated session. Returns undefined on any failure. */
@@ -111,12 +134,14 @@ export async function fetchAccountTier({ cookie, fetch: fetchImpl = globalThis.f
 }
 
 /** Human-readable quota summary. Never claims a reset time the API does not report. */
-export function formatQuotaDisplay({ remaining, accountTier } = {}) {
+export function formatQuotaDisplay({ remaining, accountTier, resetAt } = {}) {
   const lines = ['Perplexity quota:'];
   if (typeof accountTier === 'string' && accountTier.trim()) {
     lines.push(`Subscription: ${accountTier.trim()}`);
   }
   lines.push(`Remaining queries: ${remaining}`);
-  lines.push('Reset window is not reported by the rate-limit endpoint.');
+  const date = typeof resetAt === 'string' ? new Date(resetAt) : undefined;
+  if (date && !Number.isNaN(date.getTime())) lines.push(`Resets: ${date.toISOString()}`);
+  else lines.push('Reset window is not reported by the rate-limit endpoint.');
   return lines.join('\n');
 }
