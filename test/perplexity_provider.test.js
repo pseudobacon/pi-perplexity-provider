@@ -799,6 +799,23 @@ test('serializeTranscriptWithAttachments only allows images in the latest user t
   );
 });
 
+test('continuation skips earlier-turn images (already uploaded); stateless rejects them', () => {
+  const context = {
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'describe this' }, { type: 'image', data: PNG_1X1, mimeType: 'image/png' }] },
+      { role: 'assistant', content: 'It is a pixel.' },
+      { role: 'user', content: 'what color?' },
+    ],
+  };
+  const { query, attachments } = serializeTranscriptWithAttachments(context, { continuation: true });
+  assert.equal(query, 'what color?');
+  assert.equal(attachments.length, 0);
+  assert.throws(
+    () => serializeTranscriptWithAttachments(context),
+    /latest user message/,
+  );
+});
+
 test('openAskStream uploads latest-turn images before asking and fails without asking on upload failure', async () => {
   const seen = [];
   const { fetch: uploadFetchImpl } = uploadFetch();
