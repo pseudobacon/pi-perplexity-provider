@@ -6,6 +6,7 @@ import {
 } from './transport.js';
 import { normalizeOrigin } from './origin.js';
 import { createThreadStore } from './threads.js';
+import { estimateUsage } from './usage.js';
 
 const STALE_THREAD_STATUSES = new Set([400, 404, 410, 422]);
 
@@ -177,6 +178,10 @@ export function createPerplexityStreamHandler({
           },
         });
         await consumeStream({ request, parser, onEvent: options.onProviderStreamEvent });
+        output.usage = estimateUsage({
+          inputTokens: request?.estimatedInputTokens,
+          outputText: parser.answer ?? textBlock?.text ?? '',
+        });
         if (typeof options?.sessionId === 'string' && options.sessionId && threadStore) {
           const persistUuid = rootBackendUuid ?? firstBackendUuid;
           if (persistUuid) {
