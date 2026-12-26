@@ -37,7 +37,7 @@ function unsupported(code, message) {
 }
 
 /** Validate before flattening: Pi's contentText() silently drops unsupported blocks. */
-function textContent(content, role = 'message') {
+function textContent(content, role = 'message', { allowImages = false } = {}) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) {
     if (content === undefined || content === null) return '';
@@ -53,6 +53,9 @@ function textContent(content, role = 'message') {
       unsupported('UNSUPPORTED_CONTENT', `Perplexity text v1 cannot serialize ${role} content`);
     }
     if (part.type === 'image') {
+      // In continuation mode earlier images were already uploaded in their own
+      // turn and live server-side in the reused thread; only their text is needed.
+      if (allowImages) continue;
       unsupported('UNSUPPORTED_ATTACHMENT', 'Perplexity image uploads are only supported in the latest user message');
     }
     if (part.type === 'toolCall') {
@@ -186,7 +189,7 @@ function normalizeTranscript(context, getCurrentSystemPrompt, { continuation = f
       turns.push({ role: 'user', content: parsed.text });
       continue;
     }
-    const text = textContent(message.content, message.role);
+    const text = textContent(message.content, message.role, { allowImages: continuation });
     if (!text) continue;
     turns.push({ role: message.role, content: text });
   }
